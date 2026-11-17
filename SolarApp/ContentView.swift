@@ -3,9 +3,7 @@ import UIKit
 
 // MARK: - 设计系统
 //
-// 圆角是同心层级，不是所有卡片都用屏幕半径。
-// iPhone 17 Pro 屏幕圆角 62pt（ScreenCorners 实测），卡片距边 14pt，
-// 外层容器 = 62 − 14 = 48pt，弧线与屏幕平行同心；内层按体量递减。
+// 圆角同心层级：屏幕 62pt − 边距 14pt = 容器 48pt，卡片 28pt，控件 16pt。
 
 enum Design {
     static var screenRadius: CGFloat {
@@ -23,7 +21,7 @@ enum Design {
     static let padH: CGFloat = 14
 
     static let titleFont = Font.system(size: 17, weight: .semibold)
-    static let cardValue = Font.system(size: 23, weight: .bold, design: .rounded)
+    static let cardValue = Font.system(size: 22, weight: .bold, design: .rounded)
     static let label = Font.system(size: 12, weight: .medium)
     static let caption = Font.system(size: 10.5, weight: .medium)
 
@@ -34,7 +32,8 @@ enum Design {
 
 enum Palette {
     static let bg = Color(hex: 0x0B1118)
-    static let card = Color(hex: 0x1A2430)
+    static let card = Color(hex: 0x16212D)
+    static let glass = Color(hex: 0x0C2A43)
     static let accent = Color(hex: 0xF5A623)
     static let cyan = Color(hex: 0x41F4FF)
     static let text = Color(hex: 0xF6FBFF)
@@ -110,27 +109,32 @@ struct ContentView: View {
             WeatherBackdrop(kind: data.weather)
                 .ignoresSafeArea()
 
-            ScrollView(showsIndicators: false) {
-                VStack(spacing: Design.gap) {
-                    header
-                        .padding(.top, 6)
+            GeometryReader { proxy in
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: Design.gap) {
+                        header
+                            .padding(.top, 4)
 
-                    LuminaHero(data: data)
-                        .opacity(appeared ? 1 : 0)
-                        .offset(y: appeared ? 0 : 14)
+                        LuminaHero(data: data)
+                            .opacity(appeared ? 1 : 0)
+                            .offset(y: appeared ? 0 : 12)
 
-                    ForecastBar(data: data)
+                        ForecastBar(data: data)
 
-                    metricsGrid
+                        metricsGrid
 
-                    energyRow
+                        energyRow
 
-                    panelButton
+                        panelButton
+
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, Design.padH)
+                    .padding(.bottom, max(12, proxy.safeAreaInsets.bottom))
+                    .frame(minHeight: proxy.size.height, alignment: .top)
                 }
-                .padding(.horizontal, Design.padH)
-                .padding(.bottom, 34)
+                .refreshable { await refresh() }
             }
-            .refreshable { await refresh() }
 
             if !configured {
                 configHint
@@ -143,9 +147,11 @@ struct ContentView: View {
             await refresh()
         }
         .sheet(isPresented: $showSettings) {
-            SettingsView(haURL: $haURL, haToken: $haToken)
-                .presentationCornerRadius(Design.containerRadius)
-                .presentationDragIndicator(.visible)
+            SettingsView(haURL: $haURL, haToken: $haToken) {
+                Task { await refresh() }
+            }
+            .presentationCornerRadius(Design.containerRadius)
+            .presentationDragIndicator(.visible)
         }
     }
 
@@ -160,8 +166,10 @@ struct ContentView: View {
                 Text(statusLine)
                     .font(Design.caption)
                     .foregroundStyle(errorText == nil ? Palette.dim : Color(hex: 0xFF9B9B))
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
             }
-            Spacer()
+            Spacer(minLength: 8)
             Button {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showSettings = true
@@ -179,7 +187,8 @@ struct ContentView: View {
 
     private var statusLine: String {
         if let e = errorText { return e }
-        if isLoading && data.updatedAt.timeIntervalSince1970 < 100 { return "正在读取…" }
+        if isLoading { return "正在读取…" }
+        if data.isEmptyReading { return "暂无数据，下拉刷新" }
         return "更新于 \(Fmt.clock(data.updatedAt))"
     }
 
@@ -252,12 +261,8 @@ struct ContentView: View {
                 .contentTransition(.numericText())
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 14)
-        .background(Palette.card.opacity(0.62), in: RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
-                .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
-        )
+        .frame(height: 50)
+        .background(glassCard)
     }
 
     // MARK: 打开完整面板
@@ -278,8 +283,11 @@ struct ContentView: View {
             }
             .foregroundStyle(Palette.accent)
             .padding(.horizontal, 16)
-            .padding(.vertical, 15)
-            .background(Palette.accent.opacity(0.13), in: RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous))
+            .frame(height: 52)
+            .background(
+                Palette.accent.opacity(0.13),
+                in: RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
+            )
             .overlay(
                 RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
                     .stroke(Palette.accent.opacity(0.38), lineWidth: 0.8)
@@ -288,8 +296,17 @@ struct ContentView: View {
         .buttonStyle(PressableStyle())
     }
 
+    private var glassCard: some View {
+        RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
+            .fill(Palette.glass.opacity(0.42))
+            .overlay(
+                RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.12), lineWidth: 0.7)
+            )
+    }
+
     private var panelURL: URL? {
-        let base = haURL.trimmingCharacters(in: .whitespaces)
+        let base = HAClient.normalize(haURL)
         guard !base.isEmpty else { return nil }
         return URL(string: base + "/solar-board/solar")
     }
@@ -347,39 +364,218 @@ struct ContentView: View {
     }
 }
 
-// MARK: - 天气背景
+// MARK: - 动态天气背景
 
 struct WeatherBackdrop: View {
     let kind: WeatherKind
 
+    @State private var drift: CGFloat = -1
+    @State private var zoom: CGFloat = 1.04
+    @State private var sunPulse: CGFloat = 0.9
+    @State private var moonPulse: CGFloat = 0.86
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                Palette.bg
+
+                Image(kind.imageName)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .scaleEffect(zoom)
+                    .offset(x: drift * 10, y: drift * 5)
+                    .clipped()
+
+                if kind == .sunny {
+                    sunOrb(in: geo.size)
+                }
+                if kind == .night {
+                    starField(in: geo.size)
+                    moonOrb(in: geo.size)
+                }
+                if kind == .rain {
+                    RainLayer()
+                        .allowsHitTesting(false)
+                }
+
+                Clouds(size: geo.size, kind: kind)
+
+                LinearGradient(
+                    colors: [
+                        Color(hex: 0x03182D).opacity(0.08),
+                        Color(hex: 0x03182D).opacity(0.30),
+                        Color(hex: 0x02101F).opacity(0.82),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .ignoresSafeArea()
+        .onAppear {
+            withAnimation(.easeInOut(duration: 13).repeatForever(autoreverses: true)) {
+                drift = 1
+                zoom = 1.115
+            }
+            withAnimation(.easeInOut(duration: 4.5).repeatForever(autoreverses: true)) {
+                sunPulse = 1.08
+            }
+            withAnimation(.easeInOut(duration: 5.5).repeatForever(autoreverses: true)) {
+                moonPulse = 1.0
+            }
+        }
+    }
+
+    private func sunOrb(in size: CGSize) -> some View {
+        Circle()
+            .fill(
+                RadialGradient(
+                    colors: [
+                        Color(hex: 0xFFF8CE).opacity(0.95),
+                        Color(hex: 0xFFE47B).opacity(0.55),
+                        Color(hex: 0xFFD248).opacity(0.18),
+                        .clear,
+                    ],
+                    center: .center,
+                    startRadius: 4,
+                    endRadius: 90
+                )
+            )
+            .frame(width: 180, height: 180)
+            .scaleEffect(sunPulse)
+            .position(x: size.width * 0.83, y: size.height * 0.10)
+            .blendMode(.screen)
+            .allowsHitTesting(false)
+    }
+
+    private func moonOrb(in size: CGSize) -> some View {
+        Circle()
+            .fill(
+                RadialGradient(
+                    colors: [.white, Color(hex: 0xE6F2FF), Color(hex: 0x9AC4EA).opacity(0.5), .clear],
+                    center: UnitPoint(x: 0.38, y: 0.34),
+                    startRadius: 2,
+                    endRadius: 60
+                )
+            )
+            .frame(width: 110, height: 110)
+            .scaleEffect(moonPulse)
+            .position(x: size.width * 0.80, y: size.height * 0.09)
+            .blendMode(.screen)
+            .allowsHitTesting(false)
+    }
+
+    private func starField(in size: CGSize) -> some View {
+        Canvas { ctx, canvas in
+            for i in 0..<44 {
+                let seedX = Double((i * 37) % 100) / 100
+                let seedY = Double((i * 61) % 58) / 100
+                let r = 0.7 + Double(i % 3) * 0.5
+                let rect = CGRect(
+                    x: seedX * canvas.width,
+                    y: seedY * canvas.height,
+                    width: r,
+                    height: r
+                )
+                ctx.fill(Path(ellipseIn: rect), with: .color(.white.opacity(0.55)))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+/// 三层漂移云
+private struct Clouds: View {
+    let size: CGSize
+    let kind: WeatherKind
+
+    private var baseOpacity: Double {
+        switch kind {
+        case .sunny:  return 0.26
+        case .cloudy: return 0.72
+        case .rain:   return 0.42
+        case .night:  return 0.34
+        }
+    }
+
     var body: some View {
         ZStack {
-            Palette.bg
-            Image(kind.imageName)
-                .resizable()
-                .scaledToFill()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .clipped()
-                .overlay(
-                    LinearGradient(
-                        colors: [
-                            Color(hex: 0x03182D).opacity(0.10),
-                            Color(hex: 0x03182D).opacity(0.34),
-                            Color(hex: 0x02101F).opacity(0.80),
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .overlay(
-                    LinearGradient(
-                        colors: [Color(hex: 0xF5A623).opacity(0.10), .clear],
-                        startPoint: .topTrailing,
-                        endPoint: .center
-                    )
-                )
-                .animation(.easeInOut(duration: 0.7), value: kind)
+            DriftBlob(y: 0.06, widthRatio: 0.86, duration: 22, delay: 0, shift: 0.42, opacity: baseOpacity, dark: kind == .rain)
+            DriftBlob(y: 0.26, widthRatio: 0.70, duration: 28, delay: -6, shift: -0.38, opacity: baseOpacity, dark: kind == .rain)
+            DriftBlob(y: 0.52, widthRatio: 0.92, duration: 34, delay: -12, shift: 0.46, opacity: baseOpacity, dark: kind == .rain)
         }
+        .frame(width: size.width, height: size.height)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct DriftBlob: View {
+    let y: CGFloat
+    let widthRatio: CGFloat
+    let duration: Double
+    let delay: Double
+    let shift: CGFloat
+    let opacity: Double
+    let dark: Bool
+
+    @State private var x: CGFloat = 0
+
+    var body: some View {
+        GeometryReader { geo in
+            Ellipse()
+                .fill(
+                    RadialGradient(
+                        colors: dark
+                            ? [Color(hex: 0x738A9B).opacity(0.72), Color(hex: 0x274057).opacity(0.35), .clear]
+                            : [Color(hex: 0xFAFDFF).opacity(0.82), Color(hex: 0xCAE1EB).opacity(0.34), .clear],
+                        center: .center,
+                        startRadius: 8,
+                        endRadius: geo.size.width * widthRatio * 0.5
+                    )
+                )
+                .frame(width: geo.size.width * widthRatio, height: geo.size.height * 0.22)
+                .blur(radius: 26)
+                .opacity(opacity)
+                .offset(x: geo.size.width * (x - 0.42), y: geo.size.height * y)
+                .onAppear {
+                    withAnimation(
+                        .easeInOut(duration: duration)
+                        .repeatForever(autoreverses: true)
+                        .delay(delay)
+                    ) {
+                        x = shift + 0.42
+                    }
+                }
+        }
+    }
+}
+
+/// 雨滴（30fps 时间驱动，避免大量独立动画）
+private struct RainLayer: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+            Canvas { ctx, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                for i in 0..<64 {
+                    let seed = Double((i * 29) % 100) / 100.0
+                    let speed = 0.75 + Double(i % 5) * 0.16
+                    let phase = (t * speed + seed * 3.7).truncatingRemainder(dividingBy: 1.0)
+                    let x = seed * (size.width + 60) - 30
+                    let y = phase * (size.height + 120) - 60
+                    var p = Path()
+                    p.move(to: CGPoint(x: x, y: y))
+                    p.addLine(to: CGPoint(x: x - 5, y: y + 20))
+                    ctx.stroke(
+                        p,
+                        with: .color(Color(hex: 0xE3F4FF).opacity(0.42)),
+                        lineWidth: 0.9
+                    )
+                }
+            }
+        }
+        .allowsHitTesting(false)
     }
 }
 
@@ -388,6 +584,7 @@ struct WeatherBackdrop: View {
 struct LuminaHero: View {
     let data: SolarData
     @State private var dashPhase: CGFloat = 0
+    @State private var glowIn: CGFloat = 0
 
     private let boxW: CGFloat = 1617
     private let boxH: CGFloat = 971
@@ -398,42 +595,50 @@ struct LuminaHero: View {
             let h = geo.size.height
 
             ZStack {
+                RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Palette.glass.opacity(0.50), Color(hex: 0x03182D).opacity(0.32)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+
                 Image("LuminaEntities")
                     .resizable()
                     .scaledToFill()
                     .frame(width: w, height: h)
                     .clipped()
+                    .opacity(0.96)
 
                 flows(w: w, h: h)
 
-                // 光伏 (left 7.4%, top 28.7%)
                 buoyPV
-                    .position(x: w * 0.074 + 44, y: h * 0.287 + 15)
+                    .position(x: w * 0.115, y: h * 0.315)
 
-                // 住宅负载 (left 51.8%, top 19%)
                 buoyLoad
-                    .position(x: w * 0.518, y: h * 0.19 + 15)
+                    .position(x: w * 0.518, y: h * 0.215)
 
-                // 电池 (left 24.2%, bottom 17.6%)
                 buoyBattery
-                    .position(x: w * 0.242 + 28, y: h * 0.824 - 15)
+                    .position(x: w * 0.268, y: h * 0.790)
 
-                // 市电 (right 5.5%, top 30%)
                 buoyGrid
-                    .position(x: w * 0.945 - 22, y: h * 0.30 + 18)
+                    .position(x: w * 0.900, y: h * 0.330)
             }
+            .frame(width: w, height: h)
         }
         .aspectRatio(boxW / boxH, contentMode: .fit)
         .clipShape(RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
-                .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                .stroke(Color.white.opacity(0.26), lineWidth: 0.8)
         )
-        .shadow(color: Color(hex: 0x000F24).opacity(0.30), radius: 18, y: 10)
+        .shadow(color: Color(hex: 0x000F24).opacity(0.32), radius: 18, y: 10)
         .onAppear {
             withAnimation(.linear(duration: 3.4).repeatForever(autoreverses: false)) {
                 dashPhase = 220
             }
+            withAnimation(.easeOut(duration: 0.8)) { glowIn = 1 }
         }
     }
 
@@ -452,18 +657,19 @@ struct LuminaHero: View {
             pulse(.grid, active: activeGrid, w: w, h: h)
 
             Circle()
-                .fill(Palette.cyan.opacity(0.85))
-                .frame(width: max(4, w * 0.011), height: max(4, w * 0.011))
-                .blur(radius: 2)
+                .fill(Palette.cyan.opacity(0.9))
+                .frame(width: max(4, w * 0.012), height: max(4, w * 0.012))
+                .blur(radius: 1.5)
                 .position(x: w * (1010 / boxW), y: h * (640 / boxH))
         }
         .allowsHitTesting(false)
+        .opacity(glowIn)
     }
 
     private func glow(_ route: FlowShape, active: Bool, w: CGFloat, h: CGFloat) -> some View {
         route.path(in: CGSize(width: w, height: h))
-            .stroke(Palette.cyan.opacity(active ? 0.30 : 0.05), lineWidth: 7)
-            .blur(radius: 5)
+            .stroke(Palette.cyan.opacity(active ? 0.32 : 0.10), lineWidth: max(5, w * 0.018))
+            .blur(radius: 4)
     }
 
     private func pulse(_ route: FlowShape, active: Bool, w: CGFloat, h: CGFloat) -> some View {
@@ -475,13 +681,13 @@ struct LuminaHero: View {
                     endPoint: .trailing
                 ),
                 style: StrokeStyle(
-                    lineWidth: max(1.4, w * 0.006),
+                    lineWidth: max(1.6, w * 0.007),
                     lineCap: .round,
-                    dash: [max(18, w * 0.16), max(26, w * 0.20)],
+                    dash: [max(20, w * 0.18), max(26, w * 0.20)],
                     dashPhase: dashPhase
                 )
             )
-            .opacity(active ? 0.95 : 0)
+            .opacity(active ? 0.95 : 0.30)
             .animation(.easeInOut(duration: 0.4), value: active)
     }
 
@@ -492,7 +698,7 @@ struct LuminaHero: View {
 
     // MARK: 浮标
 
-    private var buoyText: CGFloat { 10 }
+    private var buoyText: CGFloat { 10.5 }
 
     private func buoy<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         content()
@@ -500,7 +706,7 @@ struct LuminaHero: View {
             .padding(.vertical, 4)
             .background(
                 LinearGradient(
-                    colors: [Color(hex: 0x021424).opacity(0.86), Color(hex: 0x083448).opacity(0.70)],
+                    colors: [Color(hex: 0x021424).opacity(0.88), Color(hex: 0x083448).opacity(0.72)],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 ),
@@ -508,7 +714,7 @@ struct LuminaHero: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(Color(hex: 0xE0FCFF).opacity(0.45), lineWidth: 0.6)
+                    .stroke(Color(hex: 0xE0FCFF).opacity(0.48), lineWidth: 0.6)
             )
             .shadow(color: Color(hex: 0x19EEFF).opacity(0.45), radius: 5)
             .foregroundStyle(Palette.cyan)
@@ -609,24 +815,20 @@ struct ForecastBar: View {
     let data: SolarData
 
     var body: some View {
-        HStack(alignment: .center, spacing: 11) {
+        HStack(alignment: .center, spacing: 10) {
             Image(systemName: data.weather.symbol)
-                .font(.system(size: 20, weight: .regular))
+                .font(.system(size: 19, weight: .regular))
                 .foregroundStyle(Palette.text.opacity(0.92))
-                .frame(width: 28)
+                .frame(width: 26)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
-                    Text("今日预计")
-                        .foregroundStyle(Palette.dim)
+                    Text("今日预计").foregroundStyle(Palette.dim)
                     Text(Fmt.kwh(data.forecastToday))
-                        .foregroundStyle(Palette.text)
-                        .fontWeight(.semibold)
-                    Text("，剩余")
-                        .foregroundStyle(Palette.dim)
+                        .foregroundStyle(Palette.text).fontWeight(.semibold)
+                    Text("，剩余").foregroundStyle(Palette.dim)
                     Text(Fmt.kwh(data.forecastRemaining))
-                        .foregroundStyle(Palette.text)
-                        .fontWeight(.semibold)
+                        .foregroundStyle(Palette.text).fontWeight(.semibold)
                 }
                 .font(.system(size: 12.5))
 
@@ -638,7 +840,6 @@ struct ForecastBar: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 4)
-        .padding(.vertical, 2)
     }
 
     private var secondLine: String {
@@ -711,12 +912,15 @@ struct MetricCard: View {
             }
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 13)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Palette.card.opacity(0.62), in: RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous))
-        .overlay(
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 92, alignment: .leading)
+        .background(
             RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
-                .stroke(Color.white.opacity(0.10), lineWidth: 0.7)
+                .fill(Palette.glass.opacity(0.42))
+                .overlay(
+                    RoundedRectangle(cornerRadius: Design.cardRadius, style: .continuous)
+                        .stroke(Color.white.opacity(0.12), lineWidth: 0.7)
+                )
         )
     }
 }
@@ -737,17 +941,18 @@ struct PressableStyle: ButtonStyle {
 struct SettingsView: View {
     @Binding var haURL: String
     @Binding var haToken: String
+    var onSave: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("Home Assistant 地址") {
-                    TextField("http://192.168.31.88:8123", text: $haURL)
+                    TextField("http://www.baifanzhoujiahong.xyz:8123", text: $haURL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
-                    Text("外网用 IPv6 时必须写成 http://[地址]:8123，方括号不能省")
+                    Text("外网建议填域名，DDNS 会自动跟随 IPv6 前缀变化；IPv6 直连要写成 http://[地址]:8123")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -756,15 +961,18 @@ struct SettingsView: View {
                     SecureField("eyJ0eXAiOiJKV1Qi...", text: $haToken)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Text("HA → 左下角个人资料 → 安全 → 长期访问令牌 → 创建")
+                    Text("HA → 个人资料 → 安全 → 长期访问令牌 → 创建")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 Section {
-                    Button("完成") { dismiss() }
-                        .frame(maxWidth: .infinity)
-                        .fontWeight(.semibold)
+                    Button("保存并刷新") {
+                        onSave()
+                        dismiss()
+                    }
+                    .frame(maxWidth: .infinity)
+                    .fontWeight(.semibold)
                 }
             }
             .navigationTitle("设置")

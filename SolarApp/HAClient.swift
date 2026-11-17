@@ -37,6 +37,8 @@ enum HAError: LocalizedError {
     case unauthorized
     case http(Int)
     case badBody
+    case emptyResponse
+    case unexpectedBody(String)
 
     var errorDescription: String? {
         switch self {
@@ -45,6 +47,8 @@ enum HAError: LocalizedError {
         case .unauthorized:  return "令牌无效或已过期（401）"
         case .http(let c):   return "HA 返回 HTTP \(c)"
         case .badBody:       return "返回内容无法解析"
+        case .emptyResponse: return "HA 返回了空内容，检查地址是否正确"
+        case .unexpectedBody(let s): return "返回内容异常：\(s)"
         }
     }
 }
@@ -119,7 +123,14 @@ struct SolarData: Equatable {
     var forecastRemaining: Double?
     var forecastTomorrow: Double?
     var weatherRaw: String
+    var rawPreview: String
     var updatedAt: Date
+
+    /// 关键读数是否全部缺失（用于诊断）
+    var isEmptyReading: Bool {
+        pv1 == nil && load == nil && soc == nil && daily == nil && forecastToday == nil
+    }
+
 
     var weather: WeatherKind { WeatherKind.from(weatherRaw) }
 
@@ -155,6 +166,8 @@ struct SolarData: Equatable {
             return (raw == "unknown" || raw == "unavailable") ? "" : raw
         }
 
+        let preview = text.count > 120 ? String(text.prefix(120)) + "…" : text
+
         return SolarData(
             pv1: num(0),
             pv2: num(1),
@@ -169,6 +182,7 @@ struct SolarData: Equatable {
             forecastRemaining: num(10),
             forecastTomorrow: num(11),
             weatherRaw: str(12),
+            rawPreview: preview,
             updatedAt: Date()
         )
     }
@@ -177,6 +191,7 @@ struct SolarData: Equatable {
         pv1: nil, pv2: nil, load: nil, soc: nil, charge: nil, discharge: nil,
         grid: nil, daily: nil, total: nil, forecastToday: nil,
         forecastRemaining: nil, forecastTomorrow: nil, weatherRaw: "",
+        rawPreview: "",
         updatedAt: Date(timeIntervalSince1970: 0)
     )
 }
@@ -187,16 +202,30 @@ struct HAClient {
     let baseURL: String
     let token: String
 
+    /// 规范化用户输入的地址：补协议、去掉末尾斜杠和多余路径
+    static func normalize(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return "" }
+        if !s.lowercased().hasPrefix("http://") && !s.lowercased().hasPrefix("https://") {
+            s = "http://" + s
+        }
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+
     func fetchSolar() async throws -> SolarData {
         guard !baseURL.isEmpty, !token.isEmpty else { throw HAError.notConfigured }
 
-        let trimmed = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let url = URL(string: trimmed + "/api/template") else { throw HAError.badURL }
+        let trimmed = HAClient.normalize(baseURL)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed + "/api/template") else {
+            throw HAError.badURL
+        }
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 12
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.timeoutInterval = 15
+        req.setValue("Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))",
+                     forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: ["template": SolarConfig.template])
 
@@ -214,6 +243,16 @@ struct HAClient {
         } else {
             throw HAError.badBody
         }
-        return SolarData.parse(text)
+
+        // 空响应或非预期内容：明确报错，而不是静默显示成一片 "--"
+        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmedText.isEmpty {
+            throw HAError.emptyResponse
+        }
+        let parsed = SolarData.parse(trimmedText)
+        if parsed.isEmptyReading {
+            throw HAError.unexpectedBody(String(trimmedText.prefix(100)))
+        }
+        return parsed
     }
 }
