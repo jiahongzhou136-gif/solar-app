@@ -1065,9 +1065,9 @@ struct SettingsView: View {
                     NavigationLink {
                         BatteryCalibrationView(client: HAClient(baseURL: haURL, token: haToken))
                     } label: {
-                        Label("电池容量校准", systemImage: "battery.100.bolt")
+                        Label("电池控制", systemImage: "battery.100.bolt")
                     }
-                    Text("磷酸铁锂 SOC 漂移时，把 BMS 容量改回电芯真实值，再做一次完整充放电循环。需 ESP32 固件支持写入。")
+                    Text("手动切换充放电通道、校准 SOC。需 ESP32 固件启用可写实体。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

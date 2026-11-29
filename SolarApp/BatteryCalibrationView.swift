@@ -38,6 +38,7 @@ struct BatteryCalibrationView: View {
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(spacing: Design.gap) {
+                BatteryPowerControlCard(client: client)
                 explainCard
                 currentCard
                 inputCard
@@ -52,7 +53,7 @@ struct BatteryCalibrationView: View {
             .padding(.bottom, 28)
         }
         .background(Palette.bg.ignoresSafeArea())
-        .navigationTitle("电池容量校准")
+        .navigationTitle("电池控制")
         .navigationBarTitleDisplayMode(.inline)
         .task { await reload() }
         .alert("确认写入容量？", isPresented: $showConfirm) {

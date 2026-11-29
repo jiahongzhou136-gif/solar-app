@@ -650,6 +650,35 @@ struct HAClient {
         )
     }
 
+    // MARK: BMS 充放电开关
+
+    /// 读 BMS 的充放电开关状态。
+    /// 返回 [key: (entityID, isOn)]，key 取 entity_id 最后一段（如 bms_charging）
+    func fetchBmsSwitchStates() async throws -> [String: (entity: String, isOn: Bool)] {
+        let tpl = "{% for s in states.switch if 'bms_' in s.entity_id %}{{ s.entity_id }}={{ s.state }};{% endfor %}"
+        let text = try await postRawTemplate(tpl).trimmingCharacters(in: .whitespacesAndNewlines)
+        var out: [String: (entity: String, isOn: Bool)] = [:]
+        for chunk in text.split(separator: ";") {
+            let parts = chunk.split(separator: "=", maxSplits: 1)
+            guard parts.count == 2 else { continue }
+            let eid = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            let raw = parts[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !eid.isEmpty, eid.contains(".") else { continue }
+            let key = eid.components(separatedBy: ".").last ?? eid
+            out[key] = (eid, raw == "on")
+        }
+        return out
+    }
+
+    /// 控制 BMS 的充放电 MOS
+    func setBmsSwitch(_ entity: String, on: Bool) async throws {
+        try await callService(
+            domain: "switch",
+            service: on ? "turn_on" : "turn_off",
+            data: ["entity_id": entity]
+        )
+    }
+
     /// 通用服务调用
     private func callService(domain: String, service: String, data: [String: Any]) async throws {
         guard !baseURL.isEmpty, !token.isEmpty else { throw HAError.notConfigured }
