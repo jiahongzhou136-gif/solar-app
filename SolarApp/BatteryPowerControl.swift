@@ -34,7 +34,7 @@ struct BatteryPowerControlCard: View {
                     await push(charging: newValue)
                 }
                 toggleRow(title: "放电", on: $dischargingOn, icon: "bolt.slash.fill") { newValue in
-                    await push(discharging: newValue)
+                    await pushDischarging(newValue)
                 }
 
                 quickActions
@@ -59,7 +59,7 @@ struct BatteryPowerControlCard: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .modifier(GlassCard())
+        .modifier(GlassCard(radius: Design.cardRadius))
         .task { await reload() }
     }
 
@@ -177,6 +177,21 @@ struct BatteryPowerControlCard: View {
             message = "充电已\(charging ? "接通" : "切断")"
         } catch {
             chargingOn = !charging   // 回滚
+            messageIsError = true
+            message = "操作失败：\(HAError.describe(error))"
+        }
+    }
+
+    private func pushDischarging(_ value: Bool) async {
+        guard let entity = dischargingEntity else { return }
+        busy = true
+        defer { busy = false }
+        do {
+            try await client.setBmsSwitch(entity, on: value)
+            messageIsError = false
+            message = "放电已\(value ? "接通" : "切断")"
+        } catch {
+            dischargingOn = !value   // 回滚
             messageIsError = true
             message = "操作失败：\(HAError.describe(error))"
         }

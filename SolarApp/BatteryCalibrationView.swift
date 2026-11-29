@@ -85,7 +85,7 @@ struct BatteryCalibrationView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .modifier(GlassCard())
+        .modifier(GlassCard(radius: Design.cardRadius))
     }
 
     // MARK: 当前值
@@ -139,7 +139,7 @@ struct BatteryCalibrationView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .modifier(GlassCard())
+        .modifier(GlassCard(radius: Design.cardRadius))
     }
 
     // MARK: 输入
@@ -193,7 +193,7 @@ struct BatteryCalibrationView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
-        .modifier(GlassCard())
+        .modifier(GlassCard(radius: Design.cardRadius))
     }
 
     // MARK: 操作
@@ -236,7 +236,7 @@ struct BatteryCalibrationView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(14)
-        .modifier(GlassCard())
+        .modifier(GlassCard(radius: Design.cardRadius))
     }
 
     private func statusCard(_ s: StatusMessage) -> some View {
@@ -251,7 +251,7 @@ struct BatteryCalibrationView: View {
             Spacer(minLength: 0)
         }
         .padding(12)
-        .modifier(GlassCard())
+        .modifier(GlassCard(radius: Design.cardRadius))
     }
 
     private var footerNote: some View {

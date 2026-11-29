@@ -223,7 +223,7 @@ struct BatteryCalibrationInline: View {
                     if loading {
                         ProgressView().controlSize(.mini).tint(Palette.dim)
                     } else {
-                        Text(entity.flatMap(\.value).map { "\(fmt($0)) Ah" } ?? "—")
+                        Text(entity.flatMap({ $0.value }).map { "\(fmt($0)) Ah" } ?? "—")
                             .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(Palette.dim)
