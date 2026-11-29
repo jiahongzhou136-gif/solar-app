@@ -1,0 +1,414 @@
+import SwiftUI
+
+// MARK: - 储能电池卡片内嵌：充放电 MOS 控制
+
+/// 卡片内可直接点按的充放电通道开关。
+///
+/// 设计约束：两个 MOS 全断会让电池与逆变器脱开（逆变器可能报"电池未连接"），
+/// 所以只暴露「只充电 / 只放电 / 双向」三个合法组合，不给"全部断开"的入口。
+struct BatteryMOSControls: View {
+    let client: HAClient
+
+    @State private var chargingEntity: String?
+    @State private var dischargingEntity: String?
+    @State private var chargingOn = true
+    @State private var dischargingOn = true
+    @State private var loading = false
+    @State private var busy = false
+    @State private var note: String?
+    @State private var noteIsError = false
+
+    private var ready: Bool { chargingEntity != nil }
+    private var locked: Bool { loading || busy }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 7) {
+                mosChip(title: "充电", on: chargingOn) {
+                    await push(charge: true, to: !chargingOn)
+                }
+                mosChip(title: "放电", on: dischargingOn) {
+                    await push(charge: false, to: !dischargingOn)
+                }
+                if locked {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Palette.dim)
+                        .frame(width: 16)
+                }
+            }
+
+            HStack(spacing: 7) {
+                quickChip("只充电") { await apply(charge: true, discharge: false) }
+                quickChip("只放电") { await apply(charge: false, discharge: true) }
+                quickChip("双向") { await apply(charge: true, discharge: true) }
+            }
+
+            if let note {
+                Text(note)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(noteIsError ? Palette.danger : Palette.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .transition(.opacity)
+            } else if !ready && !loading {
+                Text("未找到 bms_charging / bms_discharging 实体，需固件启用 switch 段")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Palette.danger)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .task { await reload() }
+    }
+
+    // MARK: 视觉
+
+    private func mosChip(title: String, on: Bool, action: @escaping () async -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Task { await action() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: on ? "bolt.fill" : "bolt.slash.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text(title)
+                    .font(.system(size: 12, weight: .semibold))
+                Spacer(minLength: 0)
+                Text(on ? "通" : "断")
+                    .font(.system(size: 10, weight: .bold))
+                    .monospacedDigit()
+            }
+            .foregroundStyle(on ? Palette.text : Palette.danger)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(on ? Palette.accent.opacity(0.20) : Palette.danger.opacity(0.13))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(on ? Palette.accent.opacity(0.50) : Palette.danger.opacity(0.40), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(locked || !ready)
+    }
+
+    private func quickChip(_ title: String, action: @escaping () async -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            Task { await action() }
+        } label: {
+            Text(title)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(Palette.dim)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Palette.text.opacity(0.06))
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(locked || !ready || chargingEntity == nil || dischargingEntity == nil)
+    }
+
+    // MARK: 逻辑
+
+    private func reload() async {
+        loading = true
+        defer { loading = false }
+        do {
+            let map = try await client.fetchBmsSwitchStates()
+            if let c = map["bms_charging"] {
+                chargingEntity = c.entity
+                chargingOn = c.isOn
+            } else {
+                chargingEntity = nil
+            }
+            if let d = map["bms_discharging"] {
+                dischargingEntity = d.entity
+                dischargingOn = d.isOn
+            } else {
+                dischargingEntity = nil
+            }
+            note = nil
+        } catch {
+            noteIsError = true
+            note = "读取状态失败：\(HAError.describe(error))"
+        }
+    }
+
+    private func push(charge: Bool, to value: Bool) async {
+        let entity = charge ? chargingEntity : dischargingEntity
+        guard let entity else { return }
+        busy = true
+        defer { busy = false }
+        // 乐观更新
+        if charge { chargingOn = value } else { dischargingOn = value }
+        do {
+            try await client.setBmsSwitch(entity, on: value)
+            noteIsError = false
+            note = "\(charge ? "充电" : "放电")已\(value ? "接通" : "切断")"
+        } catch {
+            if charge { chargingOn = !value } else { dischargingOn = !value }
+            noteIsError = true
+            note = "操作失败：\(HAError.describe(error))"
+        }
+    }
+
+    private func apply(charge: Bool, discharge: Bool) async {
+        busy = true
+        defer { busy = false }
+        do {
+            if let c = chargingEntity, charge != chargingOn {
+                try await client.setBmsSwitch(c, on: charge)
+                chargingOn = charge
+            }
+            if let d = dischargingEntity, discharge != dischargingOn {
+                try await client.setBmsSwitch(d, on: discharge)
+                dischargingOn = discharge
+            }
+            noteIsError = false
+            note = "已切换为「\(charge && discharge ? "双向" : (charge ? "只充电" : "只放电"))」"
+        } catch {
+            noteIsError = true
+            note = "切换失败：\(HAError.describe(error))"
+            await reload()
+        }
+    }
+}
+
+// MARK: - 储能电池卡片内嵌：SOC 校准
+
+/// 把「改 BMS 容量」这一步放进电池卡片，展开即用。
+///
+/// 磷酸铁锂电压曲线中段很平，BMS 靠库仑积分算 SOC 会漂；
+/// 把容量改回电芯真实值 + 一次完整充放电循环，BMS 才会重新学习实际容量。
+struct BatteryCalibrationInline: View {
+    let client: HAClient
+
+    @State private var expanded = false
+    @State private var entity: HAClient.BatteryCapacityEntity?
+    @State private var targetAh = "310"
+    @State private var loading = false
+    @State private var working = false
+    @State private var status: (text: String, isError: Bool)?
+    @State private var showConfirm = false
+
+    private var targetValue: Double? {
+        let cleaned = targetAh
+            .replacingOccurrences(of: ",", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let v = Double(cleaned), v >= 2, v <= 20000 else { return nil }
+        return v
+    }
+
+    private var canWrite: Bool { entity != nil && targetValue != nil && !working }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.snappy(duration: 0.22)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "gauge")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                    Text("SOC 校准")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Palette.title)
+                    Spacer(minLength: 0)
+                    if loading {
+                        ProgressView().controlSize(.mini).tint(Palette.dim)
+                    } else {
+                        Text(entity.flatMap(\.value).map { "\(fmt($0)) Ah" } ?? "—")
+                            .font(.system(size: 11, weight: .medium))
+                            .monospacedDigit()
+                            .foregroundStyle(Palette.dim)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Palette.sub)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
+                }
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        HStack(spacing: 4) {
+                            TextField("310", text: $targetAh)
+                                .keyboardType(.decimalPad)
+                                .font(.system(size: 17, weight: .bold, design: .rounded))
+                                .foregroundStyle(Palette.text)
+                                .multilineTextAlignment(.center)
+                                .frame(width: 62)
+                            Text("Ah")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Palette.dim)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            Palette.text.opacity(0.07),
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            showConfirm = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                if working {
+                                    ProgressView().controlSize(.mini).tint(Palette.bg)
+                                }
+                                Text(working ? "写入中" : "写入容量")
+                                    .font(.system(size: 11.5, weight: .bold))
+                            }
+                            .foregroundStyle(Palette.bg)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 7)
+                            .background(
+                                (canWrite ? Palette.accent : Palette.text.opacity(0.14)),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(!canWrite)
+                    }
+
+                    HStack(spacing: 6) {
+                        ForEach([280, 304, 310, 314], id: \.self) { v in
+                            presetChip(v)
+                        }
+                        Button {
+                            Task { await refreshFromBms() }
+                        } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(Palette.dim)
+                                .frame(width: 26, height: 22)
+                                .background(
+                                    Palette.text.opacity(0.06),
+                                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(working)
+                    }
+
+                    if let status {
+                        Text(status.text)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(status.isError ? Palette.danger : Palette.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text("改完容量后要做一次完整充放电循环，BMS 才会重新校准 SOC。")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Palette.sub.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.top, 2)
+                .transition(.opacity.combined(with: .move(edge: .top)))
+            }
+        }
+        .task { await reload() }
+        .alert("确认写入容量？", isPresented: $showConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("写入", role: .destructive) {
+                Task { await writeCapacity() }
+            }
+        } message: {
+            Text("将把 BMS 的电池容量改为 \(formattedTarget) Ah。\n\n写入后需做一次完整充放电循环（充满 → 放到低电量 → 再充满），BMS 才会重新学习实际容量并校准 SOC。")
+        }
+    }
+
+    private func presetChip(_ v: Int) -> some View {
+        let active = targetAh == String(v)
+        return Button {
+            targetAh = String(v)
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } label: {
+            Text("\(v)")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(active ? Palette.bg : Palette.dim)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 5)
+                .background(
+                    active ? Palette.accent : Palette.text.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(working)
+    }
+
+    // MARK: 逻辑
+
+    private var formattedTarget: String {
+        guard let v = targetValue else { return targetAh }
+        return fmt(v)
+    }
+
+    private func fmt(_ v: Double) -> String {
+        v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
+    }
+
+    private func reload() async {
+        loading = true
+        defer { loading = false }
+        do {
+            let e = try await client.fetchBatteryCapacityEntity()
+            entity = e
+            if let v = e?.value, targetAh == "310" {
+                targetAh = fmt(v)
+            }
+        } catch {
+            status = ("读取容量失败：\(HAError.describe(error))", true)
+        }
+    }
+
+    private func refreshFromBms() async {
+        working = true
+        defer { working = false }
+        do {
+            try await client.pressRetrieveSettings()
+            try await Task.sleep(nanoseconds: 2_500_000_000)
+            await reload()
+            status = ("已请求 BMS 重新上报参数", false)
+        } catch {
+            status = ("请求失败：\(HAError.describe(error))", true)
+        }
+    }
+
+    private func writeCapacity() async {
+        guard let entity, let value = targetValue else { return }
+        working = true
+        defer { working = false }
+        do {
+            try await client.setBatteryCapacity(entity: entity.entityID, ah: value)
+            status = ("已发送写入 \(fmt(value)) Ah", false)
+
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await client.pressRetrieveSettings()
+            try await Task.sleep(nanoseconds: 2_500_000_000)
+            await reload()
+
+            if let readBack = entity.value {
+                if abs(readBack - value) < 0.5 {
+                    status = ("写入成功，BMS 读回 \(fmt(readBack)) Ah。接着做一次完整充放电循环即可完成校准。", false)
+                } else {
+                    status = ("写入未生效，读回仍是 \(fmt(readBack)) Ah。BMS 可能拒绝了写入（部分固件需参数密码）。", true)
+                }
+            }
+        } catch {
+            status = ("写入失败：\(HAError.describe(error))", true)
+        }
+    }
+}

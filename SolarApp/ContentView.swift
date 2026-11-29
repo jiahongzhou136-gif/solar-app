@@ -308,7 +308,9 @@ struct ContentView: View {
     // MARK: 电池整行卡
 
     private var batteryCard: some View {
-        HStack(spacing: 12) {
+        VStack(alignment: .leading, spacing: 0) {
+            // 信息区：点按进入设备详情
+            HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 0) {
                     HStack(alignment: .top) {
                         iconBadge(DeviceKind.battery.icon)
@@ -339,14 +341,36 @@ struct ContentView: View {
                     .padding(.trailing, 4)
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 13)
+            .padding(.top, 13)
+            .padding(.bottom, 11)
             .frame(maxWidth: .infinity, minHeight: 132, alignment: .leading)
-        .contentShape(RoundedRectangle(cornerRadius: Design.rowRadius, style: .continuous))
-        .modifier(GlassCard(radius: Design.rowRadius))
-        .onTapGesture {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            selected = .battery
+            .contentShape(Rectangle())
+            .onTapGesture {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                selected = .battery
+            }
+
+            Rectangle()
+                .fill(Palette.text.opacity(0.08))
+                .frame(height: 0.6)
+                .padding(.horizontal, 14)
+
+            // 控制区：充放电 MOS + SOC 校准，直接嵌在卡片内
+            VStack(alignment: .leading, spacing: 9) {
+                BatteryMOSControls(client: client)
+
+                Rectangle()
+                    .fill(Palette.text.opacity(0.06))
+                    .frame(height: 0.6)
+
+                BatteryCalibrationInline(client: client)
+            }
+            .padding(.horizontal, 14)
+            .padding(.top, 10)
+            .padding(.bottom, 12)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .modifier(GlassCard(radius: Design.rowRadius))
         .matchedTransitionSource(id: DeviceKind.battery.id, in: zoomNS)
     }
 
