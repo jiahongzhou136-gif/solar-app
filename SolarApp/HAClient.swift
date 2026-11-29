@@ -512,12 +512,17 @@ struct HAClient {
     }
 
     private func postTemplate(_ ids: [String]) async throws -> String {
+        try await postRawTemplate(SolarConfig.template(ids))
+    }
+
+    /// 用任意 Jinja 模板调 /api/template。模板须是完整语句，不能再包 {{ }}。
+    private func postRawTemplate(_ template: String) async throws -> String {
         guard !baseURL.isEmpty, !token.isEmpty else { throw HAError.notConfigured }
         let base = HAClient.normalize(baseURL)
         guard !base.isEmpty, let url = URL(string: base + "/api/template") else { throw HAError.badURL }
 
         let body = try JSONSerialization.data(
-            withJSONObject: ["template": SolarConfig.template(ids)]
+            withJSONObject: ["template": template]
         )
         let headers = [
             "Authorization": "Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))",
@@ -593,6 +598,75 @@ struct HAClient {
 
         let conditions = items.prefix(4).compactMap { $0["condition"] as? String }
         return conditions.joined(separator: ",")
+    }
+
+    // MARK: BMS 控制（电池容量校准）
+    //
+    // 前提：ESP32 固件需启用 jk_bms_ble 的 number 实体（total_battery_capacity）。
+    // 只读固件下这些实体不存在，fetchBatteryCapacityEntity() 返回 nil，界面会给出提示。
+
+    /// 容量实体 + 当前读数
+    struct BatteryCapacityEntity {
+        let entityID: String
+        let value: Double?
+    }
+
+    /// 在 number 域里找容量实体（entity_id 含 battery_capacity），并读回当前值
+    func fetchBatteryCapacityEntity() async throws -> BatteryCapacityEntity? {
+        let tpl = "{% for s in states.number if 'battery_capacity' in s.entity_id %}{{ s.entity_id }}={{ s.state }};{% endfor %}"
+        let text = try await postRawTemplate(tpl).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+
+        for chunk in text.split(separator: ";") {
+            let parts = chunk.split(separator: "=", maxSplits: 1)
+            guard let idPart = parts.first.map(String.init) else { continue }
+            let entityID = idPart.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !entityID.isEmpty, !entityID.contains("unavailable"), !entityID.contains("unknown") else { continue }
+            let value = parts.count > 1
+                ? Double(parts[1].trimmingCharacters(in: .whitespacesAndNewlines))
+                : nil
+            return BatteryCapacityEntity(entityID: entityID, value: value)
+        }
+        return nil
+    }
+
+    /// 让 BMS 重新上报一帧 settings（写入后刷新读回值用）
+    func pressRetrieveSettings() async throws {
+        let tpl = "{% for s in states.button if 'retrieve_settings' in s.entity_id %}{{ s.entity_id }};{% endfor %}"
+        let text = try await postRawTemplate(tpl).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let target = text.split(separator: ";").first.map(String.init)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !target.isEmpty else {
+            throw HAError.unexpectedBody("固件里没有 retrieve_settings 按钮")
+        }
+        try await callService(domain: "button", service: "press", data: ["entity_id": target])
+    }
+
+    /// 写入电池容量（单位 Ah）。BMS 端寄存器 0x20，值 = Ah × 1000。
+    func setBatteryCapacity(entity: String, ah: Double) async throws {
+        try await callService(
+            domain: "number",
+            service: "set_value",
+            data: ["entity_id": entity, "value": ah]
+        )
+    }
+
+    /// 通用服务调用
+    private func callService(domain: String, service: String, data: [String: Any]) async throws {
+        guard !baseURL.isEmpty, !token.isEmpty else { throw HAError.notConfigured }
+        let base = HAClient.normalize(baseURL)
+        guard let url = URL(string: base + "/api/services/\(domain)/\(service)") else {
+            throw HAError.badURL
+        }
+        let body = try JSONSerialization.data(withJSONObject: data)
+        let headers = [
+            "Authorization": "Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "SolarApp/1.0",
+        ]
+        let (status, _) = try await RawHTTP.post(url: url, headers: headers, body: body)
+        if status == 401 { throw HAError.unauthorized }
+        guard (200..<300).contains(status) else { throw HAError.http(status) }
     }
 
     func fetchDetail(_ kind: DeviceKind) async throws -> DeviceDetail {
