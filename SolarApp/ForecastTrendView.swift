@@ -3,7 +3,7 @@ import Foundation
 
 // MARK: - 7 天发电趋势（Solcast 前 2 天 + Open-Meteo 辐射量校准估算）
 
-struct ForecastDayPoint: Identifiable {
+struct ForecastDayPoint: Identifiable, Codable {
     let id: Int
     let date: Date?
     let kwh: Double
@@ -17,31 +17,50 @@ final class ForecastTrendStore: ObservableObject {
     @Published var errorText: String?
     @Published var usingExternal = false
 
+    private static let coordKey = "trend.coord"
+    private static let cacheKey = "trend.cache"
+    private static let cacheStampKey = "trend.cacheStamp"
+    private static let cacheTTL: TimeInterval = 30 * 60
+
+    /// 先用 Solcast 已知的今天/明天铺底，网络回来再补齐后五天
+    func seed(todayKWh: Double?, tomorrowKWh: Double?) {
+        guard days.isEmpty else { return }
+        var points: [ForecastDayPoint] = []
+        if let today = todayKWh, today > 0.05 {
+            points.append(ForecastDayPoint(id: 0, date: Date(), kwh: today, estimated: false))
+        }
+        if let tomorrow = tomorrowKWh, tomorrow > 0.05 {
+            let d = Calendar.current.date(byAdding: .day, value: 1, to: Date())
+            points.append(ForecastDayPoint(id: 1, date: d, kwh: tomorrow, estimated: false))
+        }
+        if !points.isEmpty { days = points }
+    }
+
     func load(baseURL: String, token: String, todayKWh: Double?, tomorrowKWh: Double?) async {
+        if let cached = Self.cachedDays(), cached.count >= 5 {
+            days = cached
+            usingExternal = cached.contains { $0.estimated }
+            return
+        }
+
         loading = true
         errorText = nil
         defer { loading = false }
 
         let trimmedToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
         let base = HAClient.normalize(baseURL)
-        guard !base.isEmpty, !trimmedToken.isEmpty,
-              let cfgURL = URL(string: base + "/api/config") else {
-            errorText = HAError.notConfigured.errorDescription
+        guard !base.isEmpty, !trimmedToken.isEmpty else {
+            if days.isEmpty { errorText = HAError.notConfigured.errorDescription }
             return
         }
 
         do {
-            let cfgHeaders = ["Authorization": "Bearer \(trimmedToken)", "Accept": "application/json"]
-            let (cfgStatus, cfgData) = try await RawHTTP.get(url: cfgURL, headers: cfgHeaders)
-            guard (200..<300).contains(cfgStatus) else { throw HAError.http(cfgStatus) }
-            guard let cfg = (try? JSONSerialization.jsonObject(with: cfgData)) as? [String: Any],
-                  let lat = cfg["latitude"] as? Double,
-                  let lon = cfg["longitude"] as? Double else { throw HAError.badBody }
+            let coord = try await coordinate(base: base, token: trimmedToken)
 
             var comps = URLComponents(string: "https://api.open-meteo.com/v1/forecast")
             comps?.queryItems = [
-                URLQueryItem(name: "latitude", value: String(format: "%.4f", lat)),
-                URLQueryItem(name: "longitude", value: String(format: "%.4f", lon)),
+                URLQueryItem(name: "latitude", value: String(format: "%.5f", coord.lat)),
+                URLQueryItem(name: "longitude", value: String(format: "%.5f", coord.lon)),
                 URLQueryItem(name: "daily", value: "shortwave_radiation_sum"),
                 URLQueryItem(name: "timezone", value: "auto"),
                 URLQueryItem(name: "forecast_days", value: "7")
@@ -63,12 +82,12 @@ final class ForecastTrendStore: ObservableObject {
                 return n.doubleValue / 3.6
             }
 
-            var formatter = DateFormatter()
+            let formatter = DateFormatter()
             formatter.dateFormat = "yyyy-MM-dd"
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
 
-            // 用 Solcast 已有的当天/次日数据反推「每单位辐射量对应多少 kWh」
+            // 用 Solcast 已有数据反推「每单位辐射量对应多少 kWh」
             var scale: Double?
             if let today = todayKWh, today > 0.05, let r0 = radKWh.first ?? nil, r0 > 0.05 {
                 scale = today / r0
@@ -80,7 +99,7 @@ final class ForecastTrendStore: ObservableObject {
             var points: [ForecastDayPoint] = []
             for i in 0..<min(7, timeList.count) {
                 let date = formatter.date(from: timeList[i])
-                let kwh: Double?
+                let kwh: Double
                 let estimated: Bool
                 if i == 0, let today = todayKWh, today > 0.05 {
                     kwh = today; estimated = false
@@ -89,19 +108,63 @@ final class ForecastTrendStore: ObservableObject {
                 } else if let s = scale, let r = radKWh[i] {
                     kwh = r * s; estimated = true
                 } else {
-                    kwh = nil; estimated = true
+                    continue
                 }
-                if let kwh {
-                    points.append(ForecastDayPoint(id: i, date: date, kwh: kwh, estimated: estimated))
-                }
+                points.append(ForecastDayPoint(id: i, date: date, kwh: kwh, estimated: estimated))
             }
 
+            if points.isEmpty {
+                if days.isEmpty { errorText = "没有取到任何预测数据" }
+                return
+            }
             usingExternal = points.contains { $0.estimated }
             days = points
-            if points.isEmpty { errorText = "没有取到任何预测数据" }
+            Self.saveCache(points)
         } catch {
-            errorText = HAError.describe(error)
+            if days.isEmpty { errorText = HAError.describe(error) }
         }
+    }
+
+    // MARK: 坐标（首次取到后长期缓存，省掉一次往返）
+
+    private struct Coord { let lat: Double; let lon: Double }
+
+    private func coordinate(base: String, token: String) async throws -> Coord {
+        if let cached = Self.cachedCoord() { return cached }
+        guard let cfgURL = URL(string: base + "/api/config") else { throw HAError.badURL }
+        let headers = ["Authorization": "Bearer \(token)", "Accept": "application/json"]
+        let (status, data) = try await RawHTTP.get(url: cfgURL, headers: headers)
+        guard (200..<300).contains(status) else { throw HAError.http(status) }
+        guard let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let lat = cfg["latitude"] as? Double,
+              let lon = cfg["longitude"] as? Double else { throw HAError.badBody }
+        UserDefaults.standard.set("\(lat),\(lon)", forKey: Self.coordKey)
+        return Coord(lat: lat, lon: lon)
+    }
+
+    private static func cachedCoord() -> Coord? {
+        guard let s = UserDefaults.standard.string(forKey: coordKey) else { return nil }
+        let parts = s.split(separator: ",")
+        guard parts.count == 2,
+              let lat = Double(parts[0]), let lon = Double(parts[1]) else { return nil }
+        return Coord(lat: lat, lon: lon)
+    }
+
+    // MARK: 结果缓存（30 分钟内不重复请求）
+
+    private static func cachedDays() -> [ForecastDayPoint]? {
+        let stamp = UserDefaults.standard.double(forKey: cacheStampKey)
+        guard stamp > 0, Date().timeIntervalSince1970 - stamp < cacheTTL else { return nil }
+        guard let data = UserDefaults.standard.data(forKey: cacheKey),
+              let list = try? JSONDecoder().decode([ForecastDayPoint].self, from: data),
+              !list.isEmpty else { return nil }
+        return list
+    }
+
+    private static func saveCache(_ points: [ForecastDayPoint]) {
+        guard let data = try? JSONEncoder().encode(points) else { return }
+        UserDefaults.standard.set(data, forKey: cacheKey)
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: cacheStampKey)
     }
 }
 
@@ -128,14 +191,14 @@ struct ForecastTrendSheet: View {
         ZStack {
             Palette.bg.ignoresSafeArea()
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 14) {
                     header
-                    if store.loading && store.days.isEmpty {
+                    if store.days.isEmpty && store.loading {
                         ProgressView()
                             .tint(Palette.text)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 40)
-                    } else if let error = store.errorText, store.days.isEmpty {
+                            .padding(.vertical, 48)
+                    } else if store.days.isEmpty, let error = store.errorText {
                         errorBlock(error)
                     } else {
                         chart
@@ -144,13 +207,15 @@ struct ForecastTrendSheet: View {
                     footnote
                 }
                 .padding(.horizontal, 18)
-                .padding(.top, 8)
-                .padding(.bottom, 24)
+                .padding(.top, 10)
+                .padding(.bottom, 28)
             }
         }
-        .presentationDetents([.medium, .large])
+        .presentationBackground(.ultraThinMaterial)
+        .presentationDetents([.large])
         .presentationDragIndicator(.visible)
         .task {
+            store.seed(todayKWh: todayKWh, tomorrowKWh: tomorrowKWh)
             await store.load(baseURL: baseURL,
                              token: token,
                              todayKWh: todayKWh,
@@ -202,9 +267,9 @@ struct ForecastTrendSheet: View {
                 }
             }
         }
-        .padding(.vertical, 14)
-        .padding(.horizontal, 12)
-        .background(Palette.text.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.vertical, 16)
+        .padding(.horizontal, 14)
+        .modifier(GlassCard(radius: Design.rowRadius))
     }
 
     private var summaryRows: some View {
@@ -214,15 +279,15 @@ struct ForecastTrendSheet: View {
                     value: "\(dayLabel(best)) \(fmt(best.kwh)) kWh",
                     accent: best.id == 0)
             }
-            Divider().overlay(Palette.text.opacity(0.08))
+            Divider().overlay(Palette.text.opacity(0.10))
             if let worst = store.days.min(by: { $0.kwh < $1.kwh }) {
                 row(title: "最弱的一天",
                     value: "\(dayLabel(worst)) \(fmt(worst.kwh)) kWh",
                     accent: false)
             }
         }
-        .padding(.horizontal, 14)
-        .background(Palette.text.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .padding(.horizontal, 16)
+        .modifier(GlassCard(radius: Design.rowRadius))
     }
 
     private func row(title: String, value: String, accent: Bool) -> some View {
@@ -235,7 +300,7 @@ struct ForecastTrendSheet: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(accent ? Palette.accent : Palette.text)
         }
-        .padding(.vertical, 12)
+        .padding(.vertical, 13)
     }
 
     private var footnote: some View {
@@ -248,6 +313,7 @@ struct ForecastTrendSheet: View {
         .font(.system(size: 11))
         .foregroundStyle(Palette.sub)
         .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 4)
     }
 
     private func errorBlock(_ text: String) -> some View {
@@ -269,7 +335,8 @@ struct ForecastTrendSheet: View {
             .foregroundStyle(Palette.accent)
         }
         .frame(maxWidth: .infinity)
-        .padding(.vertical, 36)
+        .padding(.vertical, 40)
+        .modifier(GlassCard(radius: Design.rowRadius))
     }
 
     private func fmt(_ v: Double) -> String { String(format: "%.1f", v) }
