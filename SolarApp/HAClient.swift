@@ -682,7 +682,15 @@ struct HAClient {
             let eid = parts[0].trimmingCharacters(in: .whitespacesAndNewlines)
             let raw = parts[1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             guard !eid.isEmpty, eid.contains(".") else { continue }
-            let key = eid.components(separatedBy: ".").last ?? eid
+            let short = eid.components(separatedBy: ".").last ?? eid
+            // 实体名带设备前缀（guang_fu_ben_di_wang_guan_bms_charging），
+            // 界面按 bms_charging 取，这里统一裁到最后一个 bms_ 起
+            let key: String
+            if let r = short.range(of: "bms_", options: .backwards) {
+                key = String(short[r.lowerBound...])
+            } else {
+                key = short
+            }
             out[key] = (eid, raw == "on")
         }
         return out
