@@ -9,7 +9,7 @@ enum RawHTTP {
         url: URL,
         headers: [String: String],
         body: Data,
-        timeout: TimeInterval = 15
+        timeout: TimeInterval = 6
     ) async throws -> (status: Int, data: Data) {
 
         guard let host = url.host, !host.isEmpty else { throw HAError.badURL }
@@ -21,6 +21,10 @@ enum RawHTTP {
         }
 
         let params: NWParameters = isTLS ? .tls : .tcp
+        // 内网直连强制走 Wi-Fi：锁屏唤醒后 iOS 可能先尝试蜂窝再回落，一次能耗掉十几秒
+        if !isTLS, isPrivateIPv4(host) {
+            params.requiredInterfaceType = .wifi
+        }
         let connection = NWConnection(
             host: NWEndpoint.Host(host),
             port: nwPort,
@@ -58,6 +62,18 @@ enum RawHTTP {
     }
 
     // MARK: 单次请求
+
+    /// 判断是否是内网 IPv4 字面量（10/8、172.16/12、192.168/16、127/8）
+    private static func isPrivateIPv4(_ host: String) -> Bool {
+        let parts = host.split(separator: ".")
+        guard parts.count == 4,
+              let a = Int(parts[0]),
+              let b = Int(parts[1]) else { return false }
+        if a == 10 || a == 127 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        return false
+    }
 
     private static func perform(
         connection: NWConnection,

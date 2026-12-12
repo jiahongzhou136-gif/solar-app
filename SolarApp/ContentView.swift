@@ -189,6 +189,10 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .task {
+            // 先用上次成功的数据渲染，网络回来后再覆盖：避免冷启动十几秒空白
+            if data.isEmptyReading, let cached = HAClient.cachedSolar() {
+                data = cached
+            }
             withAnimation(Design.springy) { appeared = true }
             SharedConfig.save(url: haURL, token: haToken)
             await refreshLoop()
@@ -491,6 +495,16 @@ struct ContentView: View {
                 UIImpactFeedbackGenerator(style: .soft).impactOccurred()
             }
         } catch {
+            // 冷启动常见：无线未唤醒导致第一次连接超时。立刻重试一次，不等下一个 2 秒轮询。
+            if let retry = try? await client.fetchSolar() {
+                data = retry
+                errorText = nil
+                consecutiveFailures = 0
+                if haptic {
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                }
+                return
+            }
             consecutiveFailures += 1
             errorText = HAError.describe(error)
             // 连续失败后清空旧读数，避免长期停在固定数字误导

@@ -551,12 +551,30 @@ struct HAClient {
         return trimmed
     }
 
+    // MARK: - 启动缓存
+
+    private static let solarCacheKey = "solar.lastRaw"
+
+    private static func saveCache(_ text: String) {
+        guard !text.isEmpty else { return }
+        UserDefaults.standard.set(text, forKey: solarCacheKey)
+    }
+
+    /// 上次成功取数的原始串：冷启动时先渲染，避免等网络期间界面空白
+    static func cachedSolar() -> SolarData? {
+        guard let text = UserDefaults.standard.string(forKey: solarCacheKey),
+              !text.isEmpty else { return nil }
+        let cached = SolarData.parse(text)
+        return cached.isEmptyReading ? nil : cached
+    }
+
     func fetchSolar() async throws -> SolarData {
         let text = try await postTemplate(SolarConfig.mainEntities)
         var parsed = SolarData.parse(text)
         if parsed.isEmptyReading {
             throw HAError.unexpectedBody(String(text.prefix(100)))
         }
+        Self.saveCache(text)
         // 天气实体的 forecast attribute 在新版 HA 已移除，改走 get_forecasts 服务。
         // 每 10 分钟取一次，避免 2 秒轮询反复调用服务。
         if Date().timeIntervalSince(RainCache.lastFetch) > 600 {
