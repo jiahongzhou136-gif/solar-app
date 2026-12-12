@@ -5,7 +5,7 @@ import SwiftUI
 /// 卡片内可直接点按的充放电通道开关。
 ///
 /// 设计约束：两个 MOS 全断会让电池与逆变器脱开（逆变器可能报"电池未连接"），
-/// 所以只暴露「只充电 / 只放电 / 双向」三个合法组合，不给"全部断开"的入口。
+/// 所以单独关某一路时若另一路也已断开，会拦下操作。
 struct BatteryMOSControls: View {
     let client: HAClient
 
@@ -75,12 +75,6 @@ struct BatteryMOSControls: View {
                         }
                     }
 
-                    HStack(spacing: 7) {
-                        quickChip("只充电") { await apply(charge: true, discharge: false) }
-                        quickChip("只放电") { await apply(charge: false, discharge: true) }
-                        quickChip("双向") { await apply(charge: true, discharge: true) }
-                    }
-
                     if let note {
                         Text(note)
                             .font(.system(size: 10.5))
@@ -134,25 +128,6 @@ struct BatteryMOSControls: View {
         .disabled(locked || !ready)
     }
 
-    private func quickChip(_ title: String, action: @escaping () async -> Void) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            Task { await action() }
-        } label: {
-            Text(title)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(Palette.dim)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 5)
-                .background(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Palette.text.opacity(0.06))
-                )
-        }
-        .buttonStyle(.plain)
-        .disabled(locked || !ready || chargingEntity == nil || dischargingEntity == nil)
-    }
-
     // MARK: 逻辑
 
     private func reload() async {
@@ -182,6 +157,15 @@ struct BatteryMOSControls: View {
     private func push(charge: Bool, to value: Bool) async {
         let entity = charge ? chargingEntity : dischargingEntity
         guard let entity else { return }
+        // 两个 MOS 同时断开会让电池与逆变器脱开，逆变器可能报"电池未连接"
+        if !value {
+            let otherOn = charge ? dischargingOn : chargingOn
+            if !otherOn {
+                noteIsError = true
+                note = "不能同时断开两个通道，逆变器会报电池未连接"
+                return
+            }
+        }
         busy = true
         defer { busy = false }
         // 乐观更新
@@ -194,27 +178,6 @@ struct BatteryMOSControls: View {
             if charge { chargingOn = !value } else { dischargingOn = !value }
             noteIsError = true
             note = "操作失败：\(HAError.describe(error))"
-        }
-    }
-
-    private func apply(charge: Bool, discharge: Bool) async {
-        busy = true
-        defer { busy = false }
-        do {
-            if let c = chargingEntity, charge != chargingOn {
-                try await client.setBmsSwitch(c, on: charge)
-                chargingOn = charge
-            }
-            if let d = dischargingEntity, discharge != dischargingOn {
-                try await client.setBmsSwitch(d, on: discharge)
-                dischargingOn = discharge
-            }
-            noteIsError = false
-            note = "已切换为「\(charge && discharge ? "双向" : (charge ? "只充电" : "只放电"))」"
-        } catch {
-            noteIsError = true
-            note = "切换失败：\(HAError.describe(error))"
-            await reload()
         }
     }
 }
@@ -234,7 +197,7 @@ struct BatteryCalibrationInline: View {
     @State private var loading = false
     @State private var working = false
     @State private var status: (text: String, isError: Bool)?
-    @State private var showConfirm = false
+    @State private var pendingConfirm = false
 
     private var targetValue: Double? {
         let cleaned = targetAh
@@ -299,27 +262,71 @@ struct BatteryCalibrationInline: View {
                             in: RoundedRectangle(cornerRadius: 9, style: .continuous)
                         )
 
-                        Button {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            showConfirm = true
-                        } label: {
-                            HStack(spacing: 4) {
-                                if working {
-                                    ProgressView().controlSize(.mini).tint(Palette.bg)
+                        if pendingConfirm {
+                            // 第二道确认：按钮变红并显示将要写入的具体数值，6 秒不点自动退回
+                            HStack(spacing: 6) {
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+                                    pendingConfirm = false
+                                    Task { await writeCapacity() }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        if working {
+                                            ProgressView().controlSize(.mini).tint(Palette.bg)
+                                        }
+                                        Text(working ? "写入中" : "确认写入 \(formattedTarget) Ah")
+                                            .font(.system(size: 11.5, weight: .bold))
+                                    }
+                                    .foregroundStyle(Palette.bg)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Palette.danger,
+                                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    )
                                 }
-                                Text(working ? "写入中" : "写入容量")
-                                    .font(.system(size: 11.5, weight: .bold))
+                                .buttonStyle(.plain)
+                                .disabled(working)
+
+                                Button {
+                                    withAnimation(.snappy(duration: 0.18)) { pendingConfirm = false }
+                                } label: {
+                                    Text("取消")
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(Palette.dim)
+                                        .padding(.horizontal, 11)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            Palette.text.opacity(0.08),
+                                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        )
+                                }
+                                .buttonStyle(.plain)
                             }
-                            .foregroundStyle(Palette.bg)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 7)
-                            .background(
-                                (canWrite ? Palette.accent : Palette.text.opacity(0.14)),
-                                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            )
+                        } else {
+                            Button {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                withAnimation(.snappy(duration: 0.18)) { pendingConfirm = true }
+                                autoCancelConfirm()
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if working {
+                                        ProgressView().controlSize(.mini).tint(Palette.bg)
+                                    }
+                                    Text(working ? "写入中" : "写入容量")
+                                        .font(.system(size: 11.5, weight: .bold))
+                                }
+                                .foregroundStyle(Palette.bg)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(
+                                    (canWrite ? Palette.accent : Palette.text.opacity(0.14)),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(!canWrite)
                         }
-                        .buttonStyle(.plain)
-                        .disabled(!canWrite)
                     }
 
                     HStack(spacing: 6) {
@@ -359,13 +366,15 @@ struct BatteryCalibrationInline: View {
             }
         }
         .task { await reload() }
-        .alert("确认写入容量？", isPresented: $showConfirm) {
-            Button("取消", role: .cancel) {}
-            Button("写入", role: .destructive) {
-                Task { await writeCapacity() }
+    }
+
+    /// 停在“确认写入”状态超过 6 秒自动退回，避免误点后一直悬着
+    private func autoCancelConfirm() {
+        Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            if pendingConfirm && !working {
+                withAnimation(.snappy(duration: 0.18)) { pendingConfirm = false }
             }
-        } message: {
-            Text("将把 BMS 的电池容量改为 \(formattedTarget) Ah。\n\n写入后需做一次完整充放电循环（充满 → 放到低电量 → 再充满），BMS 才会重新学习实际容量并校准 SOC。")
         }
     }
 
