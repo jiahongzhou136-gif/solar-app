@@ -122,6 +122,7 @@ struct ContentView: View {
     @State private var errorText: String?
     @State private var isLoading = false
     @State private var showSettings = false
+    @State private var showTrend = false
     @State private var appeared = false
     @State private var selected: DeviceKind?
     @State private var consecutiveFailures = 0
@@ -149,7 +150,7 @@ struct ContentView: View {
                             .opacity(appeared ? 1 : 0)
                             .offset(y: appeared ? 0 : 10)
 
-                        ForecastBar(data: data)
+                        ForecastBar(data: data) { showTrend = true }
 
                         HStack(spacing: Design.gap) {
                             deviceCard(.pv1)
@@ -185,6 +186,12 @@ struct ContentView: View {
                 }
                 .presentationCornerRadius(Design.containerRadius)
                 .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented: $showTrend) {
+                ForecastTrendSheet(baseURL: haURL,
+                                   token: haToken,
+                                   todayKWh: data.forecastToday,
+                                   tomorrowKWh: data.forecastTomorrow)
             }
         }
         .preferredColorScheme(.dark)
@@ -1022,6 +1029,7 @@ private struct FlowBands: View {
 
 struct ForecastBar: View {
     let data: SolarData
+    var onOpenTrend: () -> Void = {}
 
     var body: some View {
         HStack(alignment: .center, spacing: 9) {
@@ -1053,10 +1061,18 @@ struct ForecastBar: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Palette.dim.opacity(0.75))
         }
         // 预测条嵌入天气背景，不加玻璃卡片
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onOpenTrend()
+        }
         .shadow(color: Color.black.opacity(0.55), radius: 3, y: 1)
     }
 

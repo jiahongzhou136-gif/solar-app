@@ -11,6 +11,25 @@ enum RawHTTP {
         body: Data,
         timeout: TimeInterval = 6
     ) async throws -> (status: Int, data: Data) {
+        try await send(method: "POST", url: url, headers: headers, body: body, timeout: timeout)
+    }
+
+    /// 无 body 的 GET，用于外部 HTTPS 接口（如 Open-Meteo）
+    static func get(
+        url: URL,
+        headers: [String: String] = [:],
+        timeout: TimeInterval = 8
+    ) async throws -> (status: Int, data: Data) {
+        try await send(method: "GET", url: url, headers: headers, body: nil, timeout: timeout)
+    }
+
+    private static func send(
+        method: String,
+        url: URL,
+        headers: [String: String],
+        body: Data?,
+        timeout: TimeInterval
+    ) async throws -> (status: Int, data: Data) {
 
         guard let host = url.host, !host.isEmpty else { throw HAError.badURL }
         let isTLS = url.scheme?.lowercased() == "https"
@@ -39,6 +58,7 @@ enum RawHTTP {
             group.addTask {
                 try await perform(
                     connection: connection,
+                    method: method,
                     host: host,
                     port: port,
                     isTLS: isTLS,
@@ -77,12 +97,13 @@ enum RawHTTP {
 
     private static func perform(
         connection: NWConnection,
+        method: String,
         host: String,
         port: Int,
         isTLS: Bool,
         path: String,
         headers: [String: String],
-        body: Data
+        body: Data?
     ) async throws -> (Int, Data) {
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<(Int, Data), Error>) in
@@ -129,16 +150,16 @@ enum RawHTTP {
 
                     // IPv6 字面量在 Host 头里必须带方括号，否则服务端按非法 Host 处理
                     let hostHeader = host.contains(":") ? "[\(host)]" : host
-                    var head = "POST \(path) HTTP/1.1\r\n"
+                    var head = "\(method) \(path) HTTP/1.1\r\n"
                     head += "Host: \(hostHeader)"
                     head += (port == (isTLS ? 443 : 80)) ? "\r\n" : ":\(port)\r\n"
                     head += headerLines + "\r\n"
-                    head += "Content-Length: \(body.count)\r\n"
+                    if let body { head += "Content-Length: \(body.count)\r\n" }
                     head += "Connection: close\r\n"
                     head += "\r\n"
 
                     var payload = Data(head.utf8)
-                    payload.append(body)
+                    if let body { payload.append(body) }
 
                     connection.send(content: payload, completion: .contentProcessed { error in
                         if let error {
