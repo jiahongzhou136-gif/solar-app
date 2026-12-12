@@ -20,7 +20,7 @@ final class ForecastTrendStore: ObservableObject {
     private static let coordKey = "trend.coord"
     private static let cacheKey = "trend.cache"
     private static let cacheStampKey = "trend.cacheStamp"
-    private static let cacheTTL: TimeInterval = 30 * 60
+    private static let cacheTTL: TimeInterval = 2 * 60 * 60
 
     /// 先用 Solcast 已知的今天/明天铺底，网络回来再补齐后五天
     func seed(todayKWh: Double?, tomorrowKWh: Double?) {

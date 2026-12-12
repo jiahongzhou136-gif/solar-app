@@ -175,8 +175,6 @@ struct ContentView: View {
                     configHint
                 }
             }
-            // 屏幕空间水珠：只在下雨时叠加，晴/阴零开销
-            .rainGlass(enabled: data.weather == .rain)
             .navigationBarHidden(true)
             .navigationDestination(item: $selected) { kind in
                 DeviceDetailView(kind: kind, client: client)
