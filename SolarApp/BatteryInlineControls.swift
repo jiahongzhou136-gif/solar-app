@@ -17,44 +17,84 @@ struct BatteryMOSControls: View {
     @State private var busy = false
     @State private var note: String?
     @State private var noteIsError = false
+    @State private var expanded = false
 
     private var ready: Bool { chargingEntity != nil }
     private var locked: Bool { loading || busy }
 
+    /// 收起时显示的一行摘要，避免必须展开才知道当前通断状态
+    private var summary: String {
+        if loading { return "读取中" }
+        if chargingEntity == nil { return "未接入" }
+        return "充 \(chargingOn ? "通" : "断") · 放 \(dischargingOn ? "通" : "断")"
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 7) {
-                mosChip(title: "充电", on: chargingOn) {
-                    await push(charge: true, to: !chargingOn)
+        VStack(alignment: .leading, spacing: 8) {
+            // 默认收起：日常看数据不需要这排按钮，要用时点一下展开
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.snappy(duration: 0.22)) { expanded.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "bolt.batteryblock")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Palette.accent)
+                    Text("充放电控制")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Palette.title)
+                    Spacer(minLength: 0)
+                    Text(summary)
+                        .font(.system(size: 11, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(ready ? Palette.dim : Palette.danger)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(Palette.sub)
+                        .rotationEffect(.degrees(expanded ? 90 : 0))
                 }
-                mosChip(title: "放电", on: dischargingOn) {
-                    await push(charge: false, to: !dischargingOn)
-                }
-                if locked {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .tint(Palette.dim)
-                        .frame(width: 16)
-                }
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
-            HStack(spacing: 7) {
-                quickChip("只充电") { await apply(charge: true, discharge: false) }
-                quickChip("只放电") { await apply(charge: false, discharge: true) }
-                quickChip("双向") { await apply(charge: true, discharge: true) }
-            }
+            if expanded {
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(spacing: 7) {
+                        mosChip(title: "充电", on: chargingOn) {
+                            await push(charge: true, to: !chargingOn)
+                        }
+                        mosChip(title: "放电", on: dischargingOn) {
+                            await push(charge: false, to: !dischargingOn)
+                        }
+                        if locked {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .tint(Palette.dim)
+                                .frame(width: 16)
+                        }
+                    }
 
-            if let note {
-                Text(note)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(noteIsError ? Palette.danger : Palette.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .transition(.opacity)
-            } else if !ready && !loading {
-                Text("未找到 bms_charging / bms_discharging 实体，需固件启用 switch 段")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(Palette.danger)
-                    .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 7) {
+                        quickChip("只充电") { await apply(charge: true, discharge: false) }
+                        quickChip("只放电") { await apply(charge: false, discharge: true) }
+                        quickChip("双向") { await apply(charge: true, discharge: true) }
+                    }
+
+                    if let note {
+                        Text(note)
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(noteIsError ? Palette.danger : Palette.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .transition(.opacity)
+                    } else if !ready && !loading {
+                        Text("未找到 bms_charging / bms_discharging 实体，需固件启用 switch 段")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(Palette.danger)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
         .task { await reload() }
