@@ -33,7 +33,16 @@ enum SolarConfig {
         "sun.sun",                                     // 20（夜间判定，与面板同源）
         // 21：未来数小时天气状况，用于「预计多久有雨」
         "raw:" + SolarConfig.forecastConditionsRaw,
+        // 22~24：并入主模板，避免开屏时并发额外连接（夜间 Wi-Fi 唤醒会超时）
+        SolarConfig.chargingSwitch,
+        SolarConfig.dischargingSwitch,
+        SolarConfig.capacityEntity,
     ]
+
+    /// 电池控制相关实体（固定命名，主模板一次取回）
+    static let chargingSwitch = "switch.guang_fu_ben_di_wang_guan_bms_charging"
+    static let dischargingSwitch = "switch.guang_fu_ben_di_wang_guan_bms_discharging"
+    static let capacityEntity = "number.guang_fu_ben_di_wang_guan_bms_total_battery_capacity"
 
     /// 取天气实体的逐时预报状况（缺失时返回空串，前端自动隐藏该文案）
     static let forecastConditionsRaw =
@@ -119,13 +128,14 @@ enum Sanity {
 
 /// 只描述天气本身；昼夜是独立维度（SolarData.isNight），不参与天气判定
 enum WeatherKind: String {
-    case sunny, cloudy, rain
+    case sunny, cloudy, rain, snow
 
     var imageName: String {
         switch self {
         case .sunny:  return "WeatherSunny"
         case .cloudy: return "WeatherCloudy"
         case .rain:   return "WeatherRain"
+        case .snow:   return "WeatherCloudy"
         }
     }
 
@@ -135,6 +145,7 @@ enum WeatherKind: String {
         case .sunny:  return "sun.max.fill"
         case .cloudy: return "cloud.fill"
         case .rain:   return "cloud.rain.fill"
+        case .snow:   return "cloud.snow.fill"
         }
     }
 
@@ -144,6 +155,7 @@ enum WeatherKind: String {
         case .sunny:  return "moon.stars.fill"
         case .cloudy: return "cloud.moon.fill"
         case .rain:   return "cloud.moon.rain.fill"
+        case .snow:   return "snowflake"
         }
     }
 
@@ -152,13 +164,15 @@ enum WeatherKind: String {
         case .sunny:  return "晴"
         case .cloudy: return "多云"
         case .rain:   return "有雨"
+        case .snow:   return "有雪"
         }
     }
 
     static func from(_ raw: String) -> WeatherKind {
         let s = raw.lowercased()
-        if s.contains("rain") || s.contains("pouring") || s.contains("lightning")
-            || s.contains("snow") || s.contains("hail") {
+        // 雪单独一类：图标用雪花，背景沿用多云（无独立雪景素材）
+        if s.contains("snow") || s.contains("hail") { return .snow }
+        if s.contains("rain") || s.contains("pouring") || s.contains("lightning") {
             return .rain
         }
         if s.contains("sunny") || s.contains("clear") {
@@ -365,6 +379,10 @@ struct SolarData: Equatable {
     var forecastConditions: String
     var rawPreview: String
     var updatedAt: Date
+    // 主模板顺带取回，卡片不再单独发请求
+    var bmsCharging: Bool? = nil
+    var bmsDischarging: Bool? = nil
+    var capacityAh: Double? = nil
 
     var weather: WeatherKind { WeatherKind.from(weatherRaw) }
 
@@ -433,9 +451,25 @@ struct SolarData: Equatable {
 
         let preview = text.count > 120 ? String(text.prefix(120)) + "…" : text
 
+        func flag(_ i: Int) -> Bool? {
+            guard i < parts.count else { return nil }
+            let raw = parts[i].lowercased()
+            if raw == "on" || raw == "true" { return true }
+            if raw == "off" || raw == "false" { return false }
+            return nil
+        }
+
+        // ④ PV 电压交叉校验：Modbus 偶发把电池电压写进 PV 电压寄存器（约 53V），
+        // 而 PV 组串正常在 200~400V。低电压 + 有功率 = 误读，按无效处理。
+        var pv1Voltage = meter(1, "V")
+        let pv1Power = meter(0, "W")
+        if let v = pv1Voltage, let p = pv1Power, v < 100, p > 50 {
+            pv1Voltage = nil
+        }
+
         return SolarData(
             pv1: meter(0, "W"),
-            pv1Voltage: meter(1, "V"),
+            pv1Voltage: pv1Voltage,
             pv1Current: meter(2, "A"),
             pvTotal: meter(3, "W"),
             load: meter(4, "W"),
@@ -457,7 +491,10 @@ struct SolarData: Equatable {
             sunState: str(20),
             forecastConditions: str(21),
             rawPreview: preview,
-            updatedAt: Date()
+            updatedAt: Date(),
+            bmsCharging: flag(22),
+            bmsDischarging: flag(23),
+            capacityAh: meter(24, "Ah")
         )
     }
 
@@ -532,7 +569,7 @@ struct HAClient {
         ]
 
         // 走 Network.framework，避开 ATS 对明文 HTTP 的拦截
-        let (status, data) = try await RawHTTP.post(url: url, headers: headers, body: body)
+        let (status, data) = try await HTTPClient.post(url: url, headers: headers, body: body)
 
         if status == 401 { throw HAError.unauthorized }
         guard (200..<300).contains(status) else { throw HAError.http(status) }
@@ -604,7 +641,7 @@ struct HAClient {
             "Accept": "application/json",
             "User-Agent": "SolarApp/1.0",
         ]
-        let (status, data) = try await RawHTTP.post(url: url, headers: headers, body: body)
+        let (status, data) = try await HTTPClient.post(url: url, headers: headers, body: body)
         guard (200..<300).contains(status) else { throw HAError.http(status) }
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -719,7 +756,7 @@ struct HAClient {
             "Accept": "application/json",
             "User-Agent": "SolarApp/1.0",
         ]
-        let (status, _) = try await RawHTTP.post(url: url, headers: headers, body: body)
+        let (status, _) = try await HTTPClient.post(url: url, headers: headers, body: body)
         if status == 401 { throw HAError.unauthorized }
         guard (200..<300).contains(status) else { throw HAError.http(status) }
     }

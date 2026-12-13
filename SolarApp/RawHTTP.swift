@@ -172,6 +172,13 @@ enum RawHTTP {
                     finish(.failure(error))
                 case .cancelled:
                     finish(.failure(URLError(.cancelled)))
+                case .waiting(let error):
+                    // 网络路径未就绪（手机刚唤醒时常见）：给 1.5 秒宽限后快速失败，
+                    // 交给上层重试，而不是在这里干等满 6 秒超时。
+                    // finish 内部加锁且幂等，若期间已就绪则这次调用是空操作。
+                    DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 1.5) {
+                        finish(.failure(error))
+                    }
                 default:
                     break
                 }

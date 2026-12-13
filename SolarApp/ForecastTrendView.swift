@@ -18,6 +18,8 @@ final class ForecastTrendStore: ObservableObject {
     @Published var usingExternal = false
 
     private static let coordKey = "trend.coord"
+    private static let coordStampKey = "trend.coordStamp"
+    private static let coordTTL: TimeInterval = 7 * 24 * 3600
     private static let cacheKey = "trend.cache"
     private static let cacheStampKey = "trend.cacheStamp"
     private static let cacheTTL: TimeInterval = 2 * 60 * 60
@@ -67,7 +69,7 @@ final class ForecastTrendStore: ObservableObject {
             ]
             guard let omURL = comps?.url else { throw HAError.badURL }
 
-            let (omStatus, omData) = try await RawHTTP.get(url: omURL, timeout: 10)
+            let (omStatus, omData) = try await HTTPClient.get(url: omURL, timeout: 10)
             guard (200..<300).contains(omStatus) else { throw HAError.http(omStatus) }
             guard let root = (try? JSONSerialization.jsonObject(with: omData)) as? [String: Any],
                   let daily = root["daily"] as? [String: Any],
@@ -133,16 +135,20 @@ final class ForecastTrendStore: ObservableObject {
         if let cached = Self.cachedCoord() { return cached }
         guard let cfgURL = URL(string: base + "/api/config") else { throw HAError.badURL }
         let headers = ["Authorization": "Bearer \(token)", "Accept": "application/json"]
-        let (status, data) = try await RawHTTP.get(url: cfgURL, headers: headers)
+        let (status, data) = try await HTTPClient.get(url: cfgURL, headers: headers)
         guard (200..<300).contains(status) else { throw HAError.http(status) }
         guard let cfg = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let lat = cfg["latitude"] as? Double,
               let lon = cfg["longitude"] as? Double else { throw HAError.badBody }
         UserDefaults.standard.set("\(lat),\(lon)", forKey: Self.coordKey)
+        UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: Self.coordStampKey)
         return Coord(lat: lat, lon: lon)
     }
 
     private static func cachedCoord() -> Coord? {
+        // 坐标会随 HA 位置设置变化，缓存必须设有效期，否则会一直用旧位置
+        let stamp = UserDefaults.standard.double(forKey: coordStampKey)
+        guard stamp > 0, Date().timeIntervalSince1970 - stamp < coordTTL else { return nil }
         guard let s = UserDefaults.standard.string(forKey: coordKey) else { return nil }
         let parts = s.split(separator: ",")
         guard parts.count == 2,

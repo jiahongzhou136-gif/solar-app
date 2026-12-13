@@ -295,7 +295,7 @@ struct ContentView: View {
     private func summary(for kind: DeviceKind) -> (String, String) {
         switch kind {
         case .pv1:
-            return (Fmt.watt(data.pv1), "PV2 未接入")
+            return (Fmt.watt(data.pvTotal ?? data.pv1), "总输出")
         case .inverter:
             let temp = data.inverterTemp.map { String(format: "实时 · %.1f °C", $0) } ?? "实时"
             // 与面板 _inverterPowerKey() 一致：现场无 inverter_output_power 时退回 load_power
@@ -368,13 +368,13 @@ struct ContentView: View {
 
             // 控制区：充放电 MOS + SOC 校准，直接嵌在卡片内
             VStack(alignment: .leading, spacing: 9) {
-                BatteryMOSControls(client: client)
+                BatteryMOSControls(client: client, data: data)
 
                 Rectangle()
                     .fill(Palette.text.opacity(0.06))
                     .frame(height: 0.6)
 
-                BatteryCalibrationInline(client: client)
+                BatteryCalibrationInline(client: client, data: data)
             }
             .padding(.horizontal, 14)
             .padding(.top, 10)
@@ -772,10 +772,11 @@ private struct Clouds: View {
         case .sunny:  return 0.30
         case .cloudy: return 0.82
         case .rain:   return 0.52
+        case .snow:   return 0.74
         }
     }
 
-    private var dark: Bool { isNight || kind == .rain }
+    private var dark: Bool { isNight || kind == .rain || kind == .snow }
 
     var body: some View {
         // 三层云合并到一个 Canvas、12fps，避免 3 个 withAnimation 在滚动时持续合成
@@ -870,7 +871,7 @@ struct LuminaHero: View {
 
                 // 浮标（雷凌原版字号：标签 9 / 数值 12）
                 buoy("电网", gridText, 0.233, 0.080, w: w, h: h)
-                buoy("光伏板", Fmt.watt(data.pv1), 0.807, 0.061, w: w, h: h)
+                buoy("光伏板", Fmt.watt(data.pvTotal ?? data.pv1), 0.807, 0.061, w: w, h: h)
                 loadBubble(Fmt.watt(data.load), 0.688, 0.378, w: w, h: h)
                 buoy("发电机", "0 W", 0.488, 0.934, w: w, h: h)
                 buoy("电池", batteryText, 0.873, 0.874, w: w, h: h)
@@ -1104,6 +1105,12 @@ struct SettingsView: View {
                     Text("建议填 DDNS 域名；IPv6 直连要写成 http://[地址]:8123")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+
+                Section("诊断") {
+                    NavigationLink("网络与连接诊断") {
+                        DiagnosticsView(baseURL: haURL, token: haToken)
+                    }
                 }
 
                 Section("长期访问令牌") {

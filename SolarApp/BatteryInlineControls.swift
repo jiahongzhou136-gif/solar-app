@@ -8,25 +8,30 @@ import SwiftUI
 /// 所以单独关某一路时若另一路也已断开，会拦下操作。
 struct BatteryMOSControls: View {
     let client: HAClient
+    let data: SolarData
 
-    @State private var chargingEntity: String?
-    @State private var dischargingEntity: String?
     @State private var chargingOn = true
     @State private var dischargingOn = true
-    @State private var loading = false
     @State private var busy = false
     @State private var note: String?
     @State private var noteIsError = false
     @State private var expanded = false
 
-    private var ready: Bool { chargingEntity != nil }
-    private var locked: Bool { loading || busy }
+    // 开关状态随主模板一起取回（每 2 秒），不再单独发请求
+    private var ready: Bool { data.bmsCharging != nil && data.bmsDischarging != nil }
+    private var locked: Bool { busy }
 
     /// 收起时显示的一行摘要，避免必须展开才知道当前通断状态
     private var summary: String {
-        if loading { return "读取中" }
-        if chargingEntity == nil { return "未接入" }
+        if !ready { return "未接入" }
         return "充 \(chargingOn ? "通" : "断") · 放 \(dischargingOn ? "通" : "断")"
+    }
+
+    /// 把主数据里的开关状态同步到本地（写入后有 2 秒的乐观窗口）
+    private func sync() {
+        if let c = data.bmsCharging { chargingOn = c }
+        if let d = data.bmsDischarging { dischargingOn = d }
+        if ready, noteIsError { note = nil; noteIsError = false }
     }
 
     var body: some View {
@@ -81,8 +86,8 @@ struct BatteryMOSControls: View {
                             .foregroundStyle(noteIsError ? Palette.danger : Palette.dim)
                             .fixedSize(horizontal: false, vertical: true)
                             .transition(.opacity)
-                    } else if !ready && !loading {
-                        Text("未找到 bms_charging / bms_discharging 实体，需固件启用 switch 段")
+                    } else if !ready {
+                        Text("电池未接入或 BMS 离线，通道状态暂时读不到")
                             .font(.system(size: 10.5))
                             .foregroundStyle(Palette.danger)
                             .fixedSize(horizontal: false, vertical: true)
@@ -91,7 +96,8 @@ struct BatteryMOSControls: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .task { await reload() }
+        .onAppear { sync() }
+        .onChange(of: data) { sync() }
     }
 
     // MARK: 视觉
@@ -130,33 +136,8 @@ struct BatteryMOSControls: View {
 
     // MARK: 逻辑
 
-    private func reload() async {
-        loading = true
-        defer { loading = false }
-        do {
-            let map = try await client.fetchBmsSwitchStates()
-            if let c = map["bms_charging"] {
-                chargingEntity = c.entity
-                chargingOn = c.isOn
-            } else {
-                chargingEntity = nil
-            }
-            if let d = map["bms_discharging"] {
-                dischargingEntity = d.entity
-                dischargingOn = d.isOn
-            } else {
-                dischargingEntity = nil
-            }
-            note = nil
-        } catch {
-            noteIsError = true
-            note = "读取状态失败：\(HAError.describe(error))"
-        }
-    }
-
     private func push(charge: Bool, to value: Bool) async {
-        let entity = charge ? chargingEntity : dischargingEntity
-        guard let entity else { return }
+        let entity = charge ? SolarConfig.chargingSwitch : SolarConfig.dischargingSwitch
         // 两个 MOS 同时断开会让电池与逆变器脱开，逆变器可能报"电池未连接"
         if !value {
             let otherOn = charge ? dischargingOn : chargingOn
@@ -190,14 +171,18 @@ struct BatteryMOSControls: View {
 /// 把容量改回电芯真实值 + 一次完整充放电循环，BMS 才会重新学习实际容量。
 struct BatteryCalibrationInline: View {
     let client: HAClient
+    let data: SolarData
 
     @State private var expanded = false
-    @State private var entity: HAClient.BatteryCapacityEntity?
     @State private var targetAh = "310"
-    @State private var loading = false
     @State private var working = false
     @State private var status: (text: String, isError: Bool)?
     @State private var pendingConfirm = false
+    @State private var didSeedTarget = false
+
+    /// 当前容量随主模板取回，不再单独请求
+    private var currentAh: Double? { data.capacityAh }
+    private var hasEntity: Bool { data.capacityAh != nil }
 
     private var targetValue: Double? {
         let cleaned = targetAh
@@ -207,7 +192,7 @@ struct BatteryCalibrationInline: View {
         return v
     }
 
-    private var canWrite: Bool { entity != nil && targetValue != nil && !working }
+    private var canWrite: Bool { hasEntity && targetValue != nil && !working }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -223,10 +208,10 @@ struct BatteryCalibrationInline: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Palette.title)
                     Spacer(minLength: 0)
-                    if loading {
+                    if working {
                         ProgressView().controlSize(.mini).tint(Palette.dim)
                     } else {
-                        Text(entity.flatMap({ $0.value }).map { "\(fmt($0)) Ah" } ?? "—")
+                        Text(currentAh.map { "\(fmt($0)) Ah" } ?? "—")
                             .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(Palette.dim)
@@ -365,7 +350,15 @@ struct BatteryCalibrationInline: View {
                 .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .task { await reload() }
+        .onAppear { sync() }
+        .onChange(of: data) { sync() }
+    }
+
+    /// 首次拿到容量时把输入框预填成当前值；用户改过之后不再覆盖
+    private func sync() {
+        guard !didSeedTarget, let current = currentAh else { return }
+        targetAh = fmt(current)
+        didSeedTarget = true
     }
 
     /// 停在“确认写入”状态超过 6 秒自动退回，避免误点后一直悬着
@@ -409,52 +402,40 @@ struct BatteryCalibrationInline: View {
         v == v.rounded() ? String(Int(v)) : String(format: "%.1f", v)
     }
 
-    private func reload() async {
-        loading = true
-        defer { loading = false }
-        do {
-            let e = try await client.fetchBatteryCapacityEntity()
-            entity = e
-            if let v = e?.value, targetAh == "310" {
-                targetAh = fmt(v)
-            }
-        } catch {
-            status = ("读取容量失败：\(HAError.describe(error))", true)
-        }
-    }
-
     private func refreshFromBms() async {
         working = true
         defer { working = false }
         do {
             try await client.pressRetrieveSettings()
-            try await Task.sleep(nanoseconds: 2_500_000_000)
-            await reload()
-            status = ("已请求 BMS 重新上报参数", false)
+            try await Task.sleep(nanoseconds: 3_000_000_000)
+            status = ("已请求 BMS 重新上报参数，稍后看上方数值", false)
         } catch {
             status = ("请求失败：\(HAError.describe(error))", true)
         }
     }
 
     private func writeCapacity() async {
-        guard let entity, let value = targetValue else { return }
+        guard let value = targetValue else { return }
         working = true
         defer { working = false }
         do {
-            try await client.setBatteryCapacity(entity: entity.entityID, ah: value)
+            try await client.setBatteryCapacity(entity: SolarConfig.capacityEntity, ah: value)
             status = ("已发送写入 \(fmt(value)) Ah", false)
 
             try await Task.sleep(nanoseconds: 2_000_000_000)
             try? await client.pressRetrieveSettings()
             try await Task.sleep(nanoseconds: 2_500_000_000)
-            await reload()
 
-            if let readBack = entity.value {
+            // 写操作不频繁，这里单独读一次回显做核对
+            let fetched = (try? await client.fetchBatteryCapacityEntity()) ?? nil
+            if let readBack = fetched?.value {
                 if abs(readBack - value) < 0.5 {
                     status = ("写入成功，BMS 读回 \(fmt(readBack)) Ah。接着做一次完整充放电循环即可完成校准。", false)
                 } else {
                     status = ("写入未生效，读回仍是 \(fmt(readBack)) Ah。BMS 可能拒绝了写入（部分固件需参数密码）。", true)
                 }
+            } else {
+                status = ("已写入 \(fmt(value)) Ah，等待 BMS 下次上报后核对", false)
             }
         } catch {
             status = ("写入失败：\(HAError.describe(error))", true)
