@@ -669,42 +669,33 @@ struct WeatherBackdrop: View {
 
     var body: some View {
         GeometryReader { geo in
-            TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                ZStack {
-                    Palette.bg
+            ZStack {
+                Palette.bg
 
-                    Image(imageName)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .scaleEffect(zoom)
-                        .offset(x: drift * 10, y: drift * 5)
-                        .clipped()
+                Image(imageName)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .scaleEffect(zoom)
+                    .offset(x: drift * 10, y: drift * 5)
+                    .clipped()
 
-                    if kind == .thunderstorm {
-                        LightningLayer().allowsHitTesting(false)
-                    }
-                    if isNight {
-                        NightSkyLayer().allowsHitTesting(false)
-                    }
-
-                    LinearGradient(
-                        colors: skyTint,
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+                if kind == .rain { RainLayer(intensity: 0.55).allowsHitTesting(false) }
+                if kind == .thunderstorm {
+                    RainLayer(intensity: 1.0).allowsHitTesting(false)
+                    LightningLayer().allowsHitTesting(false)
                 }
-                .frame(width: geo.size.width, height: geo.size.height)
-                .layerEffect(
-                    (kind == .rain || kind == .thunderstorm)
-                        ? ShaderLibrary.rainShader(.float2(Float(geo.size.width), Float(geo.size.height)),
-                                                   .float(Float(t)),
-                                                   .float(kind == .thunderstorm ? 1.0 : 0.55))
-                        : ShaderLibrary.passthrough(),
-                    maxSampleOffset: .zero
+                if isNight {
+                    NightSkyLayer().allowsHitTesting(false)
+                }
+
+                LinearGradient(
+                    colors: skyTint,
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
             }
+            .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.7), value: isNight)
@@ -787,29 +778,54 @@ private struct RainLayer: View {
         TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
             Canvas { ctx, size in
                 let t = timeline.date.timeIntervalSinceReferenceDate
-                // 斜向雨丝，数量与长度随强度变化
-                let dropCount = Int(75 * intensity) + 20
-                for i in 0..<dropCount {
-                    let seed = Double((i * 97 + i / 11) % 100) / 100.0
-                    let seed2 = Double((i * 53) % 100) / 100.0
-                    let speed = 0.85 + seed2 * 0.85
-                    let phase = (t * speed + seed * 5.0).truncatingRemainder(dividingBy: 1.0)
-                    let x = seed * (size.width + 90) - 45
-                    let y = phase * (size.height + 170) - 85
-                    let len = 9 + seed2 * 16
-                    let slant = 3.5 + seed2 * 3.5
-                    var p = Path()
-                    p.move(to: CGPoint(x: x, y: y))
-                    p.addLine(to: CGPoint(x: x - slant, y: y + len))
-                    ctx.stroke(p, with: .linearGradient(
-                        Gradient(colors: [Color(hex: 0xEAF4FF).opacity(0.55 + seed2 * 0.30), Color(hex: 0xEAF4FF).opacity(0)]),
-                        startPoint: CGPoint(x: x, y: y),
-                        endPoint: CGPoint(x: x - slant, y: y + len)
-                    ), lineWidth: 0.6 + seed2 * 0.5)
-                }
+                // 三层景深雨幕：远景细小慢、中景中等、近景大颗快（带高光）
+                drawDrops(ctx, size, t, count: Int(55 * intensity) + 15, wMin: 0.35, wMax: 0.7,
+                          speedMin: 0.45, speedMax: 0.8, lenMin: 6, lenMax: 12,
+                          opMin: 0.16, opMax: 0.32, highlight: false, seedBase: 0)
+                drawDrops(ctx, size, t, count: Int(30 * intensity) + 10, wMin: 0.9, wMax: 1.5,
+                          speedMin: 0.85, speedMax: 1.4, lenMin: 10, lenMax: 20,
+                          opMin: 0.28, opMax: 0.48, highlight: false, seedBase: 1000)
+                drawDrops(ctx, size, t, count: Int(12 * intensity) + 5, wMin: 1.8, wMax: 2.8,
+                          speedMin: 1.6, speedMax: 2.5, lenMin: 16, lenMax: 30,
+                          opMin: 0.4, opMax: 0.62, highlight: true, seedBase: 2000)
             }
         }
         .allowsHitTesting(false)
+    }
+
+    private func drawDrops(_ ctx: GraphicsContext, _ size: CGSize, _ t: TimeInterval,
+                           count: Int, wMin: CGFloat, wMax: CGFloat,
+                           speedMin: Double, speedMax: Double,
+                           lenMin: CGFloat, lenMax: CGFloat,
+                           opMin: Double, opMax: Double,
+                           highlight: Bool, seedBase: Int) {
+        for i in 0..<count {
+            let seed = Double((i * 97 + seedBase + i / 11) % 1000) / 1000.0
+            let seed2 = Double((i * 53 + seedBase) % 1000) / 1000.0
+            let speed = speedMin + seed2 * (speedMax - speedMin)
+            // 加速下落（重力）：phase 平方，越落越快
+            let phase = (t * speed + seed).truncatingRemainder(dividingBy: 1.0)
+            let fall = phase * phase
+            let x = seed * (size.width + 100) - 50
+            let y = fall * (size.height + 180) - 90
+            let len = lenMin + seed2 * (lenMax - lenMin)
+            let slant = 4.0 + seed2 * 4.0
+            let w = wMin + seed2 * (wMax - wMin)
+            var p = Path()
+            p.move(to: CGPoint(x: x, y: y))
+            p.addLine(to: CGPoint(x: x - slant, y: y + len))
+            ctx.stroke(p, with: .linearGradient(
+                Gradient(colors: [Color(hex: 0xEAF4FF).opacity(opMin + seed2 * (opMax - opMin)),
+                                  Color(hex: 0xEAF4FF).opacity(0)]),
+                startPoint: CGPoint(x: x, y: y),
+                endPoint: CGPoint(x: x - slant, y: y + len)
+            ), lineWidth: w)
+            // 近景雨滴高光点（反光）
+            if highlight {
+                ctx.fill(Path(ellipseIn: CGRect(x: x - w * 0.35, y: y - w * 0.35, width: w * 0.7, height: w * 0.7)),
+                         with: .color(Color.white.opacity(0.65)))
+            }
+        }
     }
 }
 
