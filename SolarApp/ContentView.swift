@@ -672,12 +672,6 @@ struct WeatherBackdrop: View {
                     starField(in: geo.size)
                     moonOrb(in: geo.size)
                 }
-                if !isNight && kind == .sunny {
-                    DustLayer(color: Color(hex: 0xFFF1C4), count: 26).allowsHitTesting(false)
-                }
-                if kind == .cloudy {
-                    DustLayer(color: Color(hex: 0xD9EAF4), count: 16).allowsHitTesting(false)
-                }
                 if kind == .rain { RainLayer(intensity: 0.55).allowsHitTesting(false) }
                 if kind == .thunderstorm {
                     RainLayer(intensity: 1.0).allowsHitTesting(false)
@@ -839,11 +833,11 @@ private struct RainLayer: View {
             Canvas { ctx, size in
                 let t = timeline.date.timeIntervalSinceReferenceDate
                 // 斜向雨丝，数量与长度随强度变化
-                let dropCount = Int(110 * intensity) + 30
+                let dropCount = Int(75 * intensity) + 20
                 for i in 0..<dropCount {
                     let seed = Double((i * 97 + i / 11) % 100) / 100.0
                     let seed2 = Double((i * 53) % 100) / 100.0
-                    let speed = 2.0 + seed2 * 2.0
+                    let speed = 0.85 + seed2 * 0.85
                     let phase = (t * speed + seed * 5.0).truncatingRemainder(dividingBy: 1.0)
                     let x = seed * (size.width + 90) - 45
                     let y = phase * (size.height + 170) - 85
@@ -854,44 +848,8 @@ private struct RainLayer: View {
                     p.addLine(to: CGPoint(x: x - slant, y: y + len))
                     ctx.stroke(p, with: .color(Color(hex: 0xDCEBFF).opacity(0.28 + seed2 * 0.26)), lineWidth: 0.7 + seed2 * 0.7)
                 }
-                // 地面溅射点
-                for i in 0..<44 {
-                    let seed = Double((i * 41) % 100) / 100.0
-                    let jit = (t * (2.5 + seed * 2) + seed * 3).truncatingRemainder(dividingBy: 1.0)
-                    let x = seed * size.width
-                    let y = size.height - 3 - jit * 9
-                    let r = 0.6 + seed * 1.5
-                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
-                             with: .color(Color(hex: 0xDCEBFF).opacity(0.32)))
-                }
             }
         }
-        .allowsHitTesting(false)
-    }
-}
-
-/// 晴天光斑 / 多云微尘：慢速漂浮的增亮粒子
-private struct DustLayer: View {
-    let color: Color
-    let count: Int
-
-    var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24)) { timeline in
-            Canvas { ctx, size in
-                let t = timeline.date.timeIntervalSinceReferenceDate
-                for i in 0..<count {
-                    let seed = Double((i * 67 + 13) % 100) / 100.0
-                    let seed2 = Double((i * 31 + 7) % 100) / 100.0
-                    let speed = 0.028 + seed2 * 0.045
-                    let x = (seed + t * speed).truncatingRemainder(dividingBy: 1.0) * size.width
-                    let y = (seed2 + t * speed * 0.55).truncatingRemainder(dividingBy: 1.0) * size.height
-                    let r = 0.8 + seed2 * 1.8
-                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
-                             with: .color(color.opacity(0.22 + seed2 * 0.32)))
-                }
-            }
-        }
-        .blendMode(.screen)
         .allowsHitTesting(false)
     }
 }
