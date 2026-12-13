@@ -843,12 +843,16 @@ private struct RainLayer: View {
                     let phase = (t * speed + seed * 5.0).truncatingRemainder(dividingBy: 1.0)
                     let x = seed * (size.width + 90) - 45
                     let y = phase * (size.height + 170) - 85
-                    let len = 13 + seed2 * 26
-                    let slant = 5.0 + seed2 * 5.0
+                    let len = 9 + seed2 * 16
+                    let slant = 3.5 + seed2 * 3.5
                     var p = Path()
                     p.move(to: CGPoint(x: x, y: y))
                     p.addLine(to: CGPoint(x: x - slant, y: y + len))
-                    ctx.stroke(p, with: .color(Color(hex: 0xDCEBFF).opacity(0.28 + seed2 * 0.26)), lineWidth: 0.7 + seed2 * 0.7)
+                    ctx.stroke(p, with: .linearGradient(
+                        Gradient(colors: [Color(hex: 0xEAF4FF).opacity(0.55 + seed2 * 0.30), Color(hex: 0xEAF4FF).opacity(0)]),
+                        startPoint: CGPoint(x: x, y: y),
+                        endPoint: CGPoint(x: x - slant, y: y + len)
+                    ), lineWidth: 0.6 + seed2 * 0.5)
                 }
             }
         }
@@ -977,13 +981,16 @@ private struct RainOverlay: View {
                     let phase = (t * speed + seed).truncatingRemainder(dividingBy: 1.0)
                     let x = seed * (size.width + 120) - 60
                     let y = phase * (size.height + 240) - 120
-                    let len = 18 + seed2 * 30
-                    let slant = 9.0 + seed2 * 7.0
+                    let len = 10 + seed2 * 18
+                    let slant = 4.5 + seed2 * 4.5
                     var p = Path()
                     p.move(to: CGPoint(x: x, y: y))
                     p.addLine(to: CGPoint(x: x - slant, y: y + len))
-                    ctx.stroke(p, with: .color(Color(hex: 0xEAF4FF).opacity(0.30 + seed2 * 0.30)),
-                               lineWidth: 1.2 + seed2 * 1.1)
+                    ctx.stroke(p, with: .linearGradient(
+                        Gradient(colors: [Color(hex: 0xEAF4FF).opacity(0.60 + seed2 * 0.30), Color(hex: 0xEAF4FF).opacity(0)]),
+                        startPoint: CGPoint(x: x, y: y),
+                        endPoint: CGPoint(x: x - slant, y: y + len)
+                    ), lineWidth: 1.0 + seed2 * 0.8)
                     splash(ctx: ctx, tipX: x - slant, tipY: y + len)
                 }
             }
@@ -1035,21 +1042,29 @@ private struct SnowOverlay: View {
                     ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
                              with: .color(Color.white.opacity(0.45 + seed2 * 0.35)))
                 }
-                // 雪积累在卡片顶部
+                // 雪积累：卡片顶部蓬松积雪带（有厚度、边缘不规则、明暗渐变）
                 for card in frames {
                     let top = card.minY
                     let w = card.width
+                    let depth: CGFloat = 11.0
                     var p = Path()
                     p.move(to: CGPoint(x: card.minX, y: top))
-                    let segs = max(3, Int(w / 22))
+                    let segs = max(5, Int(w / 14))
                     for j in 0...segs {
                         let xx = card.minX + CGFloat(j) / CGFloat(segs) * w
-                        let hh = 1.5 + lightningHash(j * 13 + Int(card.minY * 10)) * 3.0
-                        p.addLine(to: CGPoint(x: xx, y: top + CGFloat(hh)))
+                        let h1 = lightningHash(j * 13 + Int(card.minY * 10)) * 6.0
+                        let h2 = sin(CGFloat(j) * 1.9) * 2.5
+                        p.addLine(to: CGPoint(x: xx, y: top + depth + h1 + h2))
                     }
                     p.addLine(to: CGPoint(x: card.maxX, y: top))
                     p.closeSubpath()
-                    ctx.fill(p, with: .color(Color.white.opacity(0.7)))
+                    ctx.fill(p, with: .linearGradient(
+                        Gradient(colors: [Color.white.opacity(0.92),
+                                          Color.white.opacity(0.60),
+                                          Color(hex: 0xC2D2E0).opacity(0.45)]),
+                        startPoint: CGPoint(x: card.minX, y: top),
+                        endPoint: CGPoint(x: card.minX, y: top + depth + 6)
+                    ))
                 }
             }
         }
