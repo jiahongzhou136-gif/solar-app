@@ -682,11 +682,6 @@ struct WeatherBackdrop: View {
                     .offset(x: drift * 10, y: drift * 5)
                     .clipped()
 
-                if !isNight && kind == .sunny { sunOrb(in: geo.size) }
-                if isNight {
-                    starField(in: geo.size)
-                    moonOrb(in: geo.size)
-                }
                 if kind == .rain { RainLayer(intensity: 0.55).allowsHitTesting(false) }
                 if kind == .thunderstorm {
                     RainLayer(intensity: 1.0).allowsHitTesting(false)
