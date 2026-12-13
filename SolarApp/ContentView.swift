@@ -656,8 +656,6 @@ struct WeatherBackdrop: View {
 
     @State private var drift: CGFloat = -1
     @State private var zoom: CGFloat = 1.04
-    @State private var sunPulse: CGFloat = 0.9
-    @State private var moonPulse: CGFloat = 0.86
 
     private var imageName: String {
         isNight ? "WeatherNight" : kind.imageName
@@ -687,6 +685,9 @@ struct WeatherBackdrop: View {
                     RainLayer(intensity: 1.0).allowsHitTesting(false)
                     LightningLayer().allowsHitTesting(false)
                 }
+                if isNight {
+                    NightSkyLayer().allowsHitTesting(false)
+                }
 
                 LinearGradient(
                     colors: skyTint,
@@ -705,66 +706,9 @@ struct WeatherBackdrop: View {
                 drift = 1
                 zoom = 1.09
             }
-            withAnimation(.linear(duration: 5).repeatForever(autoreverses: true)) {
-                sunPulse = 1.06
-            }
-            withAnimation(.linear(duration: 6).repeatForever(autoreverses: true)) {
-                moonPulse = 0.95
-            }
         }
     }
 
-    private func sunOrb(in size: CGSize) -> some View {
-        Circle()
-            .fill(
-                RadialGradient(
-                    colors: [
-                        Color(hex: 0xFFF8CE).opacity(0.95),
-                        Color(hex: 0xFFE47B).opacity(0.55),
-                        Color(hex: 0xFFD248).opacity(0.18),
-                        .clear,
-                    ],
-                    center: .center,
-                    startRadius: 4,
-                    endRadius: 90
-                )
-            )
-            .frame(width: 180, height: 180)
-            .scaleEffect(sunPulse)
-            .position(x: size.width * 0.83, y: size.height * 0.10)
-            .blendMode(.screen)
-            .allowsHitTesting(false)
-    }
-
-    private func moonOrb(in size: CGSize) -> some View {
-        Circle()
-            .fill(
-                RadialGradient(
-                    colors: [.white, Color(hex: 0xE6F2FF), Color(hex: 0x9AC4EA).opacity(0.5), .clear],
-                    center: UnitPoint(x: 0.38, y: 0.34),
-                    startRadius: 2,
-                    endRadius: 60
-                )
-            )
-            .frame(width: 110, height: 110)
-            .scaleEffect(moonPulse)
-            .position(x: size.width * 0.80, y: size.height * 0.09)
-            .blendMode(.screen)
-            .allowsHitTesting(false)
-    }
-
-    private func starField(in size: CGSize) -> some View {
-        Canvas { ctx, canvas in
-            for i in 0..<44 {
-                let seedX = Double((i * 37) % 100) / 100
-                let seedY = Double((i * 61) % 58) / 100
-                let r = 0.7 + Double(i % 3) * 0.5
-                let rect = CGRect(x: seedX * canvas.width, y: seedY * canvas.height, width: r, height: r)
-                ctx.fill(Path(ellipseIn: rect), with: .color(.white.opacity(0.55)))
-            }
-        }
-        .allowsHitTesting(false)
-    }
 }
 
 private struct Clouds: View {
@@ -889,6 +833,44 @@ private struct LightningLayer: View {
             }
         }
         .blendMode(.screen)
+        .allowsHitTesting(false)
+    }
+}
+
+/// 夜景动态层：闪烁星星 + 偶尔流星（叠加在照片夜空上）
+private struct NightSkyLayer: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24)) { timeline in
+            Canvas { ctx, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                // 闪烁星星
+                for i in 0..<28 {
+                    let seed = Double((i * 37 + 5) % 100) / 100.0
+                    let seed2 = Double((i * 61 + 11) % 100) / 100.0
+                    let x = seed * size.width
+                    let y = seed2 * size.height * 0.65
+                    let twinkle = 0.35 + 0.65 * abs(sin(t * 1.6 + seed * 6.28))
+                    let r = 0.6 + seed2 * 0.9
+                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                             with: .color(Color.white.opacity(twinkle * 0.85)))
+                }
+                // 流星：每 7 秒一颗，快速斜向划过
+                let phase = (t / 7.0).truncatingRemainder(dividingBy: 1.0)
+                if phase < 0.10 {
+                    let p = phase / 0.10
+                    let sx = size.width * (0.12 + 0.55 * p)
+                    let sy = size.height * (0.06 + 0.14 * p)
+                    var m = Path()
+                    m.move(to: CGPoint(x: sx, y: sy))
+                    m.addLine(to: CGPoint(x: sx + 60, y: sy + 40))
+                    ctx.stroke(m, with: .linearGradient(
+                        Gradient(colors: [Color.white.opacity(0.9), Color.white.opacity(0)]),
+                        startPoint: CGPoint(x: sx, y: sy),
+                        endPoint: CGPoint(x: sx + 60, y: sy + 40)
+                    ), lineWidth: 1.4)
+                }
+            }
+        }
         .allowsHitTesting(false)
     }
 }
