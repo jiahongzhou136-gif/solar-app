@@ -126,6 +126,7 @@ struct ContentView: View {
     @State private var appeared = false
     @State private var selected: DeviceKind?
     @State private var consecutiveFailures = 0
+    @State private var weatherCardFrames: [CGRect] = []
     @Namespace private var zoomNS
 
     private var configured: Bool {
@@ -174,7 +175,12 @@ struct ContentView: View {
                 if !configured {
                     configHint
                 }
+
+                WeatherOverlay(kind: data.weather, frames: weatherCardFrames)
+                    .ignoresSafeArea()
             }
+            .coordinateSpace(name: "weatherSpace")
+            .onPreferenceChange(WeatherCardFrames.self) { weatherCardFrames = $0 }
             .navigationBarHidden(true)
             .navigationDestination(item: $selected) { kind in
                 DeviceDetailView(kind: kind, client: client)
@@ -284,6 +290,7 @@ struct ContentView: View {
                 selected = kind
             }
             .matchedTransitionSource(id: kind.id, in: zoomNS)
+            .modifier(WeatherCardReporter())
     }
 
     private func iconBadge(_ icon: HAIcon) -> some View {
@@ -383,6 +390,7 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(GlassCard(radius: Design.rowRadius))
         .matchedTransitionSource(id: DeviceKind.battery.id, in: zoomNS)
+        .modifier(WeatherCardReporter())
     }
 
     private var batteryHeadline: String {
@@ -425,6 +433,7 @@ struct ContentView: View {
         .padding(.vertical, 13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .modifier(GlassCard(radius: Design.rowRadius))
+        .modifier(WeatherCardReporter())
     }
 
     private func energyItem(_ label: String, _ value: String) -> some View {
@@ -654,6 +663,32 @@ struct WeatherBackdrop: View {
         isNight ? "WeatherNight" : kind.imageName
     }
 
+    /// 天空色调层：随天气/昼夜变化，叠加在底图上微调天空色
+    private var skyTint: [Color] {
+        if isNight {
+            return [Color(hex: 0x0A1A33).opacity(0.35),
+                    Color(hex: 0x050D1F).opacity(0.55),
+                    Color(hex: 0x02040A).opacity(0.85)]
+        }
+        switch kind {
+        case .sunny: return [Color(hex: 0x1E6FB8).opacity(0.16),
+                             Color(hex: 0x0E4A8A).opacity(0.28),
+                             Color(hex: 0x06203F).opacity(0.55)]
+        case .cloudy: return [Color(hex: 0x5A7A94).opacity(0.22),
+                              Color(hex: 0x3A5670).opacity(0.36),
+                              Color(hex: 0x16263A).opacity(0.65)]
+        case .rain: return [Color(hex: 0x3A4A5A).opacity(0.32),
+                            Color(hex: 0x26323F).opacity(0.48),
+                            Color(hex: 0x0E1620).opacity(0.78)]
+        case .snow: return [Color(hex: 0x8A96A3).opacity(0.26),
+                            Color(hex: 0x5A6470).opacity(0.40),
+                            Color(hex: 0x222830).opacity(0.70)]
+        case .thunderstorm: return [Color(hex: 0x1A2230).opacity(0.42),
+                                    Color(hex: 0x101820).opacity(0.58),
+                                    Color(hex: 0x05080E).opacity(0.88)]
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
             ZStack {
@@ -681,13 +716,7 @@ struct WeatherBackdrop: View {
                 Clouds(size: geo.size, kind: kind, isNight: isNight)
 
                 LinearGradient(
-                    colors: isNight
-                        ? [Color(hex: 0x01060E).opacity(0.34),
-                           Color(hex: 0x020A16).opacity(0.52),
-                           Color(hex: 0x01060E).opacity(0.88)]
-                        : [Color(hex: 0x03182D).opacity(0.10),
-                           Color(hex: 0x03182D).opacity(0.32),
-                           Color(hex: 0x02101F).opacity(0.86)],
+                    colors: skyTint,
                     startPoint: .top,
                     endPoint: .bottom
                 )
@@ -925,6 +954,136 @@ private func lightningBolt(seed: Int, width: CGFloat, height: CGFloat) -> Path {
     return p
 }
 
+// MARK: - 前景天气交互层（雨溅射 + 雪积累在玻璃卡片上）
+
+struct WeatherCardFrames: PreferenceKey {
+    static var defaultValue: [CGRect] = []
+    static func reduce(value: inout [CGRect], nextValue: () -> [CGRect]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
+struct WeatherCardReporter: ViewModifier {
+    func body(content: Content) -> some View {
+        content.background {
+            GeometryReader { geo in
+                Color.clear.preference(key: WeatherCardFrames.self,
+                                       value: [geo.frame(in: .named("weatherSpace"))])
+            }
+        }
+    }
+}
+
+struct WeatherOverlay: View {
+    let kind: WeatherKind
+    let frames: [CGRect]
+
+    var body: some View {
+        if kind == .rain || kind == .thunderstorm {
+            RainOverlay(frames: frames, intensity: kind == .thunderstorm ? 1.0 : 0.55)
+        } else if kind == .snow {
+            SnowOverlay(frames: frames)
+        }
+    }
+}
+
+/// 前景雨：慢速近景雨滴，命中卡片顶部时溅射
+private struct RainOverlay: View {
+    let frames: [CGRect]
+    var intensity: Double = 0.55
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            Canvas { ctx, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                let count = Int(38 * intensity) + 20
+                for i in 0..<count {
+                    let seed = Double((i * 89 + i / 13) % 100) / 100.0
+                    let seed2 = Double((i * 47) % 100) / 100.0
+                    let speed = 0.5 + seed2 * 0.4
+                    let phase = (t * speed + seed).truncatingRemainder(dividingBy: 1.0)
+                    let x = seed * (size.width + 120) - 60
+                    let y = phase * (size.height + 240) - 120
+                    let len = 18 + seed2 * 30
+                    let slant = 9.0 + seed2 * 7.0
+                    var p = Path()
+                    p.move(to: CGPoint(x: x, y: y))
+                    p.addLine(to: CGPoint(x: x - slant, y: y + len))
+                    ctx.stroke(p, with: .color(Color(hex: 0xEAF4FF).opacity(0.30 + seed2 * 0.30)),
+                               lineWidth: 1.2 + seed2 * 1.1)
+                    splash(ctx: ctx, tipX: x - slant, tipY: y + len)
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+
+    private func splash(ctx: GraphicsContext, tipX: CGFloat, tipY: CGFloat) {
+        for card in frames {
+            guard tipX >= card.minX - 8, tipX <= card.maxX + 8 else { continue }
+            let top = card.minY
+            let d = tipY - top
+            guard d > -6, d < 16 else { continue }
+            let prog = (d + 6) / 22.0
+            let fade = 1.0 - abs(prog - 0.4)
+            guard fade > 0 else { continue }
+            for j in 0..<5 {
+                let a = CGFloat(lightningHash(j * 7 + 3))
+                let ang = CGFloat(j) / 5.0 * 2 * CGFloat.pi + a * 0.9
+                let dist = prog * (5 + a * 10)
+                let sx = tipX + cos(ang) * dist
+                let sy = top - abs(sin(ang)) * dist * 0.7
+                let r = 0.9 + a * 1.3
+                ctx.fill(Path(ellipseIn: CGRect(x: sx, y: sy, width: r, height: r)),
+                         with: .color(Color(hex: 0xEAF4FF).opacity(fade * 0.6)))
+            }
+        }
+    }
+}
+
+/// 前景雪：飘落雪花 + 积累在卡片顶部
+private struct SnowOverlay: View {
+    let frames: [CGRect]
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            Canvas { ctx, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                // 飘雪（慢速、左右摆动）
+                for i in 0..<46 {
+                    let seed = Double((i * 71 + i / 9) % 100) / 100.0
+                    let seed2 = Double((i * 43) % 100) / 100.0
+                    let speed = 0.20 + seed2 * 0.18
+                    let phase = (t * speed + seed).truncatingRemainder(dividingBy: 1.0)
+                    let sway = sin(t * 0.7 + seed * 6.28) * 14.0
+                    let x = seed * size.width + sway
+                    let y = phase * (size.height + 120) - 60
+                    let r = 1.0 + seed2 * 1.7
+                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                             with: .color(Color.white.opacity(0.45 + seed2 * 0.35)))
+                }
+                // 雪积累在卡片顶部
+                for card in frames {
+                    let top = card.minY
+                    let w = card.width
+                    var p = Path()
+                    p.move(to: CGPoint(x: card.minX, y: top))
+                    let segs = max(3, Int(w / 22))
+                    for j in 0...segs {
+                        let xx = card.minX + CGFloat(j) / CGFloat(segs) * w
+                        let hh = 1.5 + lightningHash(j * 13 + Int(card.minY * 10)) * 3.0
+                        p.addLine(to: CGPoint(x: xx, y: top + CGFloat(hh)))
+                    }
+                    p.addLine(to: CGPoint(x: card.maxX, y: top))
+                    p.closeSubpath()
+                    ctx.fill(p, with: .color(Color.white.opacity(0.7)))
+                }
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 // MARK: - 全景卡（雷凌 ios 版建筑 1:1 还原）
 // 底图：从 iPhone 原图抠出（1170×1100，透明底，含底图自带的青色标识）
 // 三条流动线：视频实测 全部向右，速度 25/40/32 pt/s，颜色 #12D4F0
@@ -961,6 +1120,7 @@ struct LuminaHero: View {
             }
         }
         .aspectRatio(1110.0 / 905.0, contentMode: .fit)
+        .modifier(WeatherCardReporter())
         .onAppear {
             withAnimation(.easeOut(duration: 0.8)) { glowIn = 1 }
         }
