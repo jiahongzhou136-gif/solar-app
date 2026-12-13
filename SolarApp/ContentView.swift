@@ -669,33 +669,42 @@ struct WeatherBackdrop: View {
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                Palette.bg
+            TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                ZStack {
+                    Palette.bg
 
-                Image(imageName)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .scaleEffect(zoom)
-                    .offset(x: drift * 10, y: drift * 5)
-                    .clipped()
+                    Image(imageName)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .scaleEffect(zoom)
+                        .offset(x: drift * 10, y: drift * 5)
+                        .clipped()
 
-                if kind == .rain { RainLayer(intensity: 0.55).allowsHitTesting(false) }
-                if kind == .thunderstorm {
-                    RainLayer(intensity: 1.0).allowsHitTesting(false)
-                    LightningLayer().allowsHitTesting(false)
+                    if kind == .thunderstorm {
+                        LightningLayer().allowsHitTesting(false)
+                    }
+                    if isNight {
+                        NightSkyLayer().allowsHitTesting(false)
+                    }
+
+                    LinearGradient(
+                        colors: skyTint,
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
                 }
-                if isNight {
-                    NightSkyLayer().allowsHitTesting(false)
-                }
-
-                LinearGradient(
-                    colors: skyTint,
-                    startPoint: .top,
-                    endPoint: .bottom
+                .frame(width: geo.size.width, height: geo.size.height)
+                .layerEffect(
+                    (kind == .rain || kind == .thunderstorm)
+                        ? ShaderLibrary.rainShader(.float2(Float(geo.size.width), Float(geo.size.height)),
+                                                   .float(Float(t)),
+                                                   .float(kind == .thunderstorm ? 1.0 : 0.55))
+                        : ShaderLibrary.passthrough(),
+                    maxSampleOffset: .zero
                 )
             }
-            .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea()
         .animation(.easeInOut(duration: 0.7), value: isNight)
