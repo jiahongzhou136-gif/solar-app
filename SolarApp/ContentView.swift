@@ -663,30 +663,10 @@ struct WeatherBackdrop: View {
         isNight ? "WeatherNight" : kind.imageName
     }
 
-    /// 天空色调层：随天气/昼夜变化，叠加在底图上微调天空色
+    /// 底部压暗层：顶部透明不污染照片天空，底部压暗保证文字可读
     private var skyTint: [Color] {
-        if isNight {
-            return [Color(hex: 0x0A1A33).opacity(0.35),
-                    Color(hex: 0x050D1F).opacity(0.55),
-                    Color(hex: 0x02040A).opacity(0.85)]
-        }
-        switch kind {
-        case .sunny: return [Color(hex: 0x1E6FB8).opacity(0.16),
-                             Color(hex: 0x0E4A8A).opacity(0.28),
-                             Color(hex: 0x06203F).opacity(0.55)]
-        case .cloudy: return [Color(hex: 0x5A7A94).opacity(0.22),
-                              Color(hex: 0x3A5670).opacity(0.36),
-                              Color(hex: 0x16263A).opacity(0.65)]
-        case .rain: return [Color(hex: 0x3A4A5A).opacity(0.32),
-                            Color(hex: 0x26323F).opacity(0.48),
-                            Color(hex: 0x0E1620).opacity(0.78)]
-        case .snow: return [Color(hex: 0x8A96A3).opacity(0.26),
-                            Color(hex: 0x5A6470).opacity(0.40),
-                            Color(hex: 0x222830).opacity(0.70)]
-        case .thunderstorm: return [Color(hex: 0x1A2230).opacity(0.42),
-                                    Color(hex: 0x101820).opacity(0.58),
-                                    Color(hex: 0x05080E).opacity(0.88)]
-        }
+        let bottom = isNight ? Color(hex: 0x01060E) : Color(hex: 0x02101F)
+        return [.clear, bottom.opacity(0.35), bottom.opacity(0.80)]
     }
 
     var body: some View {
@@ -712,8 +692,6 @@ struct WeatherBackdrop: View {
                     RainLayer(intensity: 1.0).allowsHitTesting(false)
                     LightningLayer().allowsHitTesting(false)
                 }
-
-                Clouds(size: geo.size, kind: kind, isNight: isNight)
 
                 LinearGradient(
                     colors: skyTint,
