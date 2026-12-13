@@ -993,6 +993,23 @@ private struct RainOverlay: View {
                     ), lineWidth: 1.0 + seed2 * 0.8)
                     splash(ctx: ctx, tipX: x - slant, tipY: y + len)
                 }
+                // 面板表面水珠：雨滴落在玻璃上形成的痕迹
+                for card in frames {
+                    let w = card.width
+                    let h = card.height
+                    let n = max(3, Int(w / 80))
+                    for j in 0..<n {
+                        let s1 = lightningHash(j * 31 + Int(card.minY))
+                        let s2 = lightningHash(j * 17 + Int(card.maxX))
+                        let x = card.minX + 10 + s1 * (w - 20)
+                        let y = card.minY + 10 + s2 * (h - 24)
+                        let r = 1.1 + s2 * 1.4
+                        ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                                 with: .color(Color(hex: 0xEAF4FF).opacity(0.45 + s1 * 0.3)))
+                        ctx.fill(Path(ellipseIn: CGRect(x: x - r * 0.3, y: y - r * 0.3, width: r * 0.5, height: r * 0.5)),
+                                 with: .color(Color.white.opacity(0.7)))
+                    }
+                }
             }
         }
         .allowsHitTesting(false)
