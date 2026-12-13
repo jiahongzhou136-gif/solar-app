@@ -128,7 +128,7 @@ enum Sanity {
 
 /// 只描述天气本身；昼夜是独立维度（SolarData.isNight），不参与天气判定
 enum WeatherKind: String {
-    case sunny, cloudy, rain, snow
+    case sunny, cloudy, rain, snow, thunderstorm
 
     var imageName: String {
         switch self {
@@ -136,6 +136,7 @@ enum WeatherKind: String {
         case .cloudy: return "WeatherCloudy"
         case .rain:   return "WeatherRain"
         case .snow:   return "WeatherCloudy"
+        case .thunderstorm: return "WeatherRain"
         }
     }
 
@@ -146,6 +147,7 @@ enum WeatherKind: String {
         case .cloudy: return "cloud.fill"
         case .rain:   return "cloud.rain.fill"
         case .snow:   return "cloud.snow.fill"
+        case .thunderstorm: return "cloud.bolt.rain.fill"
         }
     }
 
@@ -156,6 +158,7 @@ enum WeatherKind: String {
         case .cloudy: return "cloud.moon.fill"
         case .rain:   return "cloud.moon.rain.fill"
         case .snow:   return "snowflake"
+        case .thunderstorm: return "cloud.moon.bolt.fill"
         }
     }
 
@@ -165,6 +168,7 @@ enum WeatherKind: String {
         case .cloudy: return "多云"
         case .rain:   return "有雨"
         case .snow:   return "有雪"
+        case .thunderstorm: return "雷雨"
         }
     }
 
@@ -172,7 +176,11 @@ enum WeatherKind: String {
         let s = raw.lowercased()
         // 雪单独一类：图标用雪花，背景沿用多云（无独立雪景素材）
         if s.contains("snow") || s.contains("hail") { return .snow }
-        if s.contains("rain") || s.contains("pouring") || s.contains("lightning") {
+        // 雷雨优先：闪电/雷暴/风暴单独一类，避免被 rain 吞掉
+        if s.contains("lightning") || s.contains("thunder") || s.contains("storm") {
+            return .thunderstorm
+        }
+        if s.contains("rain") || s.contains("pouring") {
             return .rain
         }
         if s.contains("sunny") || s.contains("clear") {

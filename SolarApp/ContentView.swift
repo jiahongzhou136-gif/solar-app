@@ -672,7 +672,17 @@ struct WeatherBackdrop: View {
                     starField(in: geo.size)
                     moonOrb(in: geo.size)
                 }
-                if kind == .rain { RainLayer().allowsHitTesting(false) }
+                if !isNight && kind == .sunny {
+                    DustLayer(color: Color(hex: 0xFFF1C4), count: 26).allowsHitTesting(false)
+                }
+                if kind == .cloudy {
+                    DustLayer(color: Color(hex: 0xD9EAF4), count: 16).allowsHitTesting(false)
+                }
+                if kind == .rain { RainLayer(intensity: 0.55).allowsHitTesting(false) }
+                if kind == .thunderstorm {
+                    RainLayer(intensity: 1.0).allowsHitTesting(false)
+                    LightningLayer().allowsHitTesting(false)
+                }
 
                 Clouds(size: geo.size, kind: kind, isNight: isNight)
 
@@ -773,10 +783,11 @@ private struct Clouds: View {
         case .cloudy: return 0.82
         case .rain:   return 0.52
         case .snow:   return 0.74
+        case .thunderstorm: return 0.64
         }
     }
 
-    private var dark: Bool { isNight || kind == .rain || kind == .snow }
+    private var dark: Bool { isNight || kind == .rain || kind == .snow || kind == .thunderstorm }
 
     var body: some View {
         // 三层云合并到一个 Canvas、12fps，避免 3 个 withAnimation 在滚动时持续合成
@@ -821,25 +832,139 @@ private struct Clouds: View {
 }
 
 private struct RainLayer: View {
+    var intensity: Double = 0.55
+
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 12)) { timeline in
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
             Canvas { ctx, size in
                 let t = timeline.date.timeIntervalSinceReferenceDate
-                for i in 0..<64 {
-                    let seed = Double((i * 29) % 100) / 100.0
-                    let speed = 0.75 + Double(i % 5) * 0.16
-                    let phase = (t * speed + seed * 3.7).truncatingRemainder(dividingBy: 1.0)
-                    let x = seed * (size.width + 60) - 30
-                    let y = phase * (size.height + 120) - 60
+                // 斜向雨丝，数量与长度随强度变化
+                let dropCount = Int(110 * intensity) + 30
+                for i in 0..<dropCount {
+                    let seed = Double((i * 97 + i / 11) % 100) / 100.0
+                    let seed2 = Double((i * 53) % 100) / 100.0
+                    let speed = 2.0 + seed2 * 2.0
+                    let phase = (t * speed + seed * 5.0).truncatingRemainder(dividingBy: 1.0)
+                    let x = seed * (size.width + 90) - 45
+                    let y = phase * (size.height + 170) - 85
+                    let len = 13 + seed2 * 26
+                    let slant = 5.0 + seed2 * 5.0
                     var p = Path()
                     p.move(to: CGPoint(x: x, y: y))
-                    p.addLine(to: CGPoint(x: x - 5, y: y + 20))
-                    ctx.stroke(p, with: .color(Color(hex: 0xE3F4FF).opacity(0.42)), lineWidth: 0.9)
+                    p.addLine(to: CGPoint(x: x - slant, y: y + len))
+                    ctx.stroke(p, with: .color(Color(hex: 0xDCEBFF).opacity(0.28 + seed2 * 0.26)), lineWidth: 0.7 + seed2 * 0.7)
+                }
+                // 地面溅射点
+                for i in 0..<44 {
+                    let seed = Double((i * 41) % 100) / 100.0
+                    let jit = (t * (2.5 + seed * 2) + seed * 3).truncatingRemainder(dividingBy: 1.0)
+                    let x = seed * size.width
+                    let y = size.height - 3 - jit * 9
+                    let r = 0.6 + seed * 1.5
+                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                             with: .color(Color(hex: 0xDCEBFF).opacity(0.32)))
                 }
             }
         }
         .allowsHitTesting(false)
     }
+}
+
+/// 晴天光斑 / 多云微尘：慢速漂浮的增亮粒子
+private struct DustLayer: View {
+    let color: Color
+    let count: Int
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24)) { timeline in
+            Canvas { ctx, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                for i in 0..<count {
+                    let seed = Double((i * 67 + 13) % 100) / 100.0
+                    let seed2 = Double((i * 31 + 7) % 100) / 100.0
+                    let speed = 0.028 + seed2 * 0.045
+                    let x = (seed + t * speed).truncatingRemainder(dividingBy: 1.0) * size.width
+                    let y = (seed2 + t * speed * 0.55).truncatingRemainder(dividingBy: 1.0) * size.height
+                    let r = 0.8 + seed2 * 1.8
+                    ctx.fill(Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                             with: .color(color.opacity(0.22 + seed2 * 0.32)))
+                }
+            }
+        }
+        .blendMode(.screen)
+        .allowsHitTesting(false)
+    }
+}
+
+/// 雷云闪电：确定性随机周期闪光 + 分叉折线 + 全屏白光
+private struct LightningLayer: View {
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30)) { timeline in
+            Canvas { ctx, size in
+                let t = timeline.date.timeIntervalSinceReferenceDate
+                let period = 4.5
+                let cycle = Int(t / period)
+                let within = t - Double(cycle) * period
+                let r = lightningHash(cycle)
+                guard r > 0.40 else { return }
+                let flashAt = period * (0.25 + r * 0.5)
+                let glow = max(0.0, 1.0 - abs(within - flashAt) / 0.16)
+                guard glow > 0.04 else { return }
+                // 全屏白光（乌云被照亮）
+                let full = Path { p in p.addRect(CGRect(origin: .zero, size: size)) }
+                ctx.fill(full, with: .color(Color.white.opacity(glow * 0.30)))
+                // 主闪电
+                let main = lightningBolt(seed: cycle * 7, width: size.width, height: size.height * 0.60)
+                ctx.stroke(main, with: .color(Color(hex: 0xBBD6FF).opacity(glow * 0.55)), lineWidth: 5.5)
+                ctx.stroke(main, with: .color(Color.white.opacity(glow * 0.95)), lineWidth: 2.0)
+                // 第二道小闪电
+                if lightningHash(cycle * 3 + 1) > 0.55 {
+                    let sub = lightningBolt(seed: cycle * 11 + 2, width: size.width, height: size.height * 0.42)
+                    ctx.stroke(sub, with: .color(Color.white.opacity(glow * 0.70)), lineWidth: 1.1)
+                }
+            }
+        }
+        .blendMode(.screen)
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - 闪电辅助（确定性伪随机，保证 TimelineView 逐帧重算稳定）
+
+private func lightningHash(_ n: Int) -> Double {
+    var x = UInt64(bitPattern: Int64(n)) &* 0x9E3779B97F4A7C15
+    x ^= x >> 30
+    x &*= 0xBF58476D1CE4E5B9
+    x ^= x >> 27
+    x &*= 0x94D049BB133111EB
+    x ^= x >> 31
+    return Double(x % 100000) / 100000.0
+}
+
+private func lightningBolt(seed: Int, width: CGFloat, height: CGFloat) -> Path {
+    var p = Path()
+    let startX = width * (0.18 + lightningHash(seed) * 0.64)
+    var x = startX
+    var y: CGFloat = -8
+    p.move(to: CGPoint(x: x, y: y))
+    let segments = 7 + Int(lightningHash(seed + 5) * 6)
+    for i in 1...segments {
+        let h = lightningHash(seed * 13 + i)
+        let nx = x + (h - 0.5) * width * 0.30
+        let ny = y + height / CGFloat(segments)
+        p.addLine(to: CGPoint(x: nx, y: ny))
+        if h > 0.62 {
+            let h2 = lightningHash(seed * 17 + i * 3)
+            let bx = nx + (h2 - 0.5) * width * 0.16
+            let by = ny + height * 0.07
+            p.move(to: CGPoint(x: nx, y: ny))
+            p.addLine(to: CGPoint(x: bx, y: by))
+            p.move(to: CGPoint(x: nx, y: ny))
+        }
+        x = nx
+        y = ny
+    }
+    return p
 }
 
 // MARK: - 全景卡（雷凌 ios 版建筑 1:1 还原）
