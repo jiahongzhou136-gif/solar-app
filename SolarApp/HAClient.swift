@@ -127,7 +127,7 @@ enum Sanity {
 // MARK: - 天气
 
 /// 只描述天气本身；昼夜是独立维度（SolarData.isNight），不参与天气判定
-enum WeatherKind: String {
+enum WeatherKind: String, CaseIterable {
     case sunny, cloudy, rain, snow, thunderstorm
 
     var imageName: String {

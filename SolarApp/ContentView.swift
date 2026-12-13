@@ -1356,6 +1356,17 @@ struct SettingsView: View {
                     }
                 }
 
+                Section("天气预览") {
+                    NavigationLink {
+                        WeatherPreviewView()
+                    } label: {
+                        Label("天气背景预览", systemImage: "cloud.sun.rain")
+                    }
+                    Text("手动切换天气类型，预览背景特效。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section("长期访问令牌") {
                     SecureField("eyJ0eXAiOiJKV1Qi...", text: $haToken)
                         .textInputAutocapitalization(.never)
