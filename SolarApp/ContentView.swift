@@ -193,7 +193,7 @@ struct ContentView: View {
                     .navigationTransition(.zoom(sourceID: kind.id, in: zoomNS))
             }
             .sheet(isPresented: $showSettings) {
-                SettingsView(haURL: $haURL, haToken: $haToken) {
+                SettingsView(haURL: $haURL, haToken: $haToken, store: store) {
                     store.configure(url: haURL, token: haToken)
                     Task { await store.refreshNow() }
                 }
@@ -1304,6 +1304,7 @@ struct ForecastBar: View {
 struct SettingsView: View {
     @Binding var haURL: String
     @Binding var haToken: String
+    var store: TelemetryStore
     var onSave: () -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -1322,7 +1323,7 @@ struct SettingsView: View {
 
                 Section("诊断") {
                     NavigationLink("网络与连接诊断") {
-                        DiagnosticsView(baseURL: haURL, token: haToken)
+                        DiagnosticsView(baseURL: haURL, token: haToken, store: store)
                     }
                 }
 

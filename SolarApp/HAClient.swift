@@ -8,6 +8,18 @@ enum SolarConfig {
 
     static let prefix = "sensor.guang_fu_ben_di_wang_guan_"
 
+    /// P1 网关成帧实体：一条 text_sensor 状态 = 一整帧 JSON（seq/skew/partial + 主界面网关字段）
+    static let snapshotEntity = "sensor.guang_fu_ben_di_wang_guan_solar_snapshot"
+
+    /// 不走网关的字段（Solcast / 天气 / 太阳）：快照路径下单独用一次小模板取，不参与一致性门闸
+    static let externalEntities: [String] = [
+        "sensor.solcast_pv_forecast_forecast_today",
+        "sensor.solcast_pv_forecast_forecast_remaining_today",
+        "sensor.solcast_pv_forecast_forecast_tomorrow",
+        "weather.forecast_wo_de_jia",
+        "sun.sun",
+    ]
+
     /// 主界面一次取回（顺序即解析下标，勿随意调整）
     static let mainEntities: [String] = [
         prefix + "pv1_power",                          // 0
@@ -408,6 +420,33 @@ struct SolarData: Equatable {
     var fastAt: [String: Date] = [:]
     /// 关键功率字段的最大时间偏斜（只统计最近 9 秒内刚变化过的字段；未变化的字段不参与）
     var fastSkew: TimeInterval? = nil
+    // ── 网关成帧（P1 快照）字段；模板兼容路径下保持默认值 ──
+    /// 网关快照帧序号（-1 = 模板兼容路径）
+    var seq: Int = -1
+    /// 网关本轮四段未采齐
+    var partial: Bool = false
+    /// 网关自报的帧内偏斜（四段最先/最后到达的毫秒差）
+    var skewMS: Int = 0
+    /// 网关成帧在 HA 的提交时刻（/api/states 的 last_updated）
+    var frameAt: Date? = nil
+    /// 外部字段（Solcast 预测 / 天气 / 太阳）这一帧是否取到；false 时 Store 沿用上一帧的值
+    var externalsLoaded: Bool = true
+
+    /// 只有网关快照帧才带 seq（≥0）；模板兼容路径为 -1
+    var isGatewayFrame: Bool { seq >= 0 }
+
+    /// 外部字段这一次没取到时沿用上一帧，避免标题栏与天气背景闪 "--"
+    func fillingExternals(from old: SolarData) -> SolarData {
+        guard !externalsLoaded else { return self }
+        var copy = self
+        copy.forecastToday = old.forecastToday
+        copy.forecastRemaining = old.forecastRemaining
+        copy.forecastTomorrow = old.forecastTomorrow
+        copy.weatherRaw = old.weatherRaw
+        copy.sunState = old.sunState
+        copy.externalsLoaded = true
+        return copy
+    }
 
     var weather: WeatherKind { WeatherKind.from(weatherRaw) }
 
@@ -492,6 +531,8 @@ struct SolarData: Equatable {
             && lhs.forecastConditions == rhs.forecastConditions
             && lhs.bmsCharging == rhs.bmsCharging && lhs.bmsDischarging == rhs.bmsDischarging
             && lhs.capacityAh == rhs.capacityAh && lhs.fastAt == rhs.fastAt && lhs.fastSkew == rhs.fastSkew
+            && lhs.seq == rhs.seq && lhs.partial == rhs.partial && lhs.skewMS == rhs.skewMS
+            && lhs.frameAt == rhs.frameAt
     }
 
     /// 解析带时间戳的主模板：每实体两段「值|last_updated 秒」，raw 条目第二段为 -1
@@ -695,38 +736,176 @@ struct HAClient {
         return trimmed
     }
 
-    // MARK: - 启动缓存
+    // MARK: - 启动缓存（Codable 整帧缓存，快照路径与模板路径共用）
 
-    /// v2：缓存体改为「值|时间戳」成对格式，旧串直接作废（旧格式按新规则解析会整段错位）
-    private static let solarCacheKey = "solar.lastRaw.v2"
-    private static let solarCacheAtKey = "solar.lastFetchAt"
+    private static let solarCacheKey = "solar.frame.v3"
 
-    private static func saveCache(_ text: String, at: Date) {
-        guard !text.isEmpty else { return }
-        UserDefaults.standard.set(text, forKey: solarCacheKey)
-        UserDefaults.standard.set(at, forKey: solarCacheAtKey)
+    private static func saveCache(_ frame: SolarData) {
+        guard !frame.isEmptyReading, let data = try? JSONEncoder().encode(CachedSolar(frame)) else { return }
+        UserDefaults.standard.set(data, forKey: solarCacheKey)
     }
 
-    /// 上次成功取到的帧：冷启动时先渲染，避免等网络期间界面空白。
-    /// 时间戳用写入缓存的真实时刻，不能用解析时刻顶替（否则 20 分钟前的数会显示成「更新于 现在」）。
+    /// 上次成功取到的整帧：冷启动时先渲染，避免等网络期间界面空白。
+    /// updatedAt 保留写入时的真实读取时刻（不是解出缓存的时刻）。
     static func cachedSolar() -> SolarData? {
-        guard let text = UserDefaults.standard.string(forKey: solarCacheKey),
-              !text.isEmpty else { return nil }
-        let at = UserDefaults.standard.object(forKey: solarCacheAtKey) as? Date ?? Date(timeIntervalSince1970: 0)
-        let cached = SolarData.parse(text, fetchedAt: at)
-        return cached.isEmptyReading ? nil : cached
+        guard let data = UserDefaults.standard.data(forKey: solarCacheKey),
+              let cached = try? JSONDecoder().decode(CachedSolar.self, from: data) else { return nil }
+        let frame = cached.solar()
+        return frame.isEmptyReading ? nil : frame
     }
 
-    /// 只取主模板一帧。天气（10 分钟一次）不在这里内联 await，否则每 10 分钟就有一次刷新被多拖一个往返。
+    /// 主取数入口：优先读网关成帧实体（P1 快照）；该实体不存在/未就绪时退回模板兼容路径。
     func fetchSolar() async throws -> SolarData {
         let now = Date()
+        if let frame = try await fetchSnapshotFrame(fetchedAt: now) {
+            Self.saveCache(frame)
+            return frame
+        }
+        return try await fetchLegacySolar(fetchedAt: now)
+    }
+
+    /// 读 sensor..._solar_snapshot：一条 HA 状态 = 一整帧 JSON。
+    /// 返回 nil 表示实体不存在或还是 unknown（例如固件未升级）→ 调用方走模板兼容路径。
+    private func fetchSnapshotFrame(fetchedAt: Date) async throws -> SolarData? {
+        guard !baseURL.isEmpty, !token.isEmpty else { throw HAError.notConfigured }
+        let base = HAClient.normalize(baseURL)
+        guard let url = URL(string: base + "/api/states/" + SolarConfig.snapshotEntity) else { throw HAError.badURL }
+        let headers = [
+            "Authorization": "Bearer \(token.trimmingCharacters(in: .whitespacesAndNewlines))",
+            "Accept": "application/json",
+            "User-Agent": "SolarApp/1.0",
+        ]
+        let (status, data) = try await HTTPClient.get(url: url, headers: headers, timeout: 6)
+        if status == 401 { throw HAError.unauthorized }
+        if status == 404 { return nil }
+        guard (200..<300).contains(status) else { throw HAError.http(status) }
+        guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let stateStr = obj["state"] as? String,
+              let frameDate = HAClient.parseHAStamp(obj["last_updated"] as? String) else { return nil }
+        let trimmed = stateStr.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != "unknown", trimmed != "unavailable", !trimmed.isEmpty,
+              let frameData = trimmed.data(using: .utf8),
+              let d = (try? JSONSerialization.jsonObject(with: frameData)) as? [String: Any] else { return nil }
+
+        // 紧凑键（固件 P2 终版，HA state 上限 255 字符）：
+        //   s/k/p   seq / skew_ms / partial(0|1)
+        //   v1 pt g l c d   pv1 / pv_total / grid / load / chg / dis（整数 W）
+        //   vv va soc it is w   pv1_v / pv1_a / soc / inv_temp / inv_status / warn
+        //   dp tp dc dd cap   daily_pv / total_pv / daily_chg / daily_dis / cap
+        //   cs ds   充/放电开关（1|0）
+        // 同时兼容旧长键（v1 帧或手写调试数据）。
+        func number(_ raw: Any?) -> NSNumber? {
+            guard let raw, !(raw is NSNull) else { return nil }
+            if let n = raw as? NSNumber { return n }
+            if let s = raw as? String, let v = Double(s) { return NSNumber(value: v) }
+            return nil
+        }
+        func num(_ keys: [String], _ unit: String? = nil) -> Double? {
+            var raw: Any?
+            for k in keys where d[k] != nil { raw = d[k]; break }
+            guard let n = number(raw)?.doubleValue else { return nil }
+            if let unit { return Sanity.check(n, unit: unit) }
+            return n
+        }
+        func flag(_ keys: [String]) -> Bool? {
+            for k in keys {
+                guard let raw = d[k], !(raw is NSNull) else { continue }
+                if let n = raw as? NSNumber { return n.doubleValue != 0 }
+                if let s = (raw as? String)?.lowercased() {
+                    if s == "on" || s == "true" || s == "1" { return true }
+                    if s == "off" || s == "false" || s == "0" { return false }
+                }
+            }
+            return nil
+        }
+
+        guard let seq = number(d["s"] ?? d["seq"])?.intValue else { return nil }
+
+        // 与 parse 同一条交叉校验：电池电压偶发串进 PV 电压寄存器（<100V 却有大功率 ⇒ 判无效）
+        let pv1Power = num(["v1", "pv1"], "W")
+        var pv1Voltage = num(["vv", "pv1_v"], "V")
+        if let v = pv1Voltage, let p = pv1Power, v < 100, p > 50 { pv1Voltage = nil }
+
+        var snap = SolarData.empty
+        snap.pv1 = pv1Power
+        snap.pv1Voltage = pv1Voltage
+        snap.pv1Current = num(["va", "pv1_a"], "A")
+        snap.pvTotal = num(["pt", "pv_total"], "W")
+        snap.load = num(["l", "load"], "W")
+        snap.soc = num(["soc"], "%")
+        snap.charge = num(["c", "chg"], "W")
+        snap.discharge = num(["d", "dis"], "W")
+        snap.grid = num(["g", "grid"], "W")
+        snap.dailyCharge = num(["dc", "daily_chg"], "kWh")
+        snap.dailyDischarge = num(["dd", "daily_dis"], "kWh")
+        snap.dailyPv = num(["dp", "daily_pv"], "kWh")
+        snap.totalPv = num(["tp", "total_pv"], "kWh")
+        snap.inverterTemp = num(["it", "inv_temp"], "°C")
+        snap.inverterStatus = num(["is", "inv_status"]).map { String(format: "%.0f", $0) } ?? ""
+        snap.warningCode = num(["w", "warn"]).map { String(format: "%.0f", $0) } ?? ""
+        snap.capacityAh = num(["cap"], "Ah")
+        snap.bmsCharging = flag(["cs", "chg_sw"])
+        snap.bmsDischarging = flag(["ds", "dis_sw"])
+        snap.seq = seq
+        snap.partial = (d["p"] ?? d["partial"]).map { (number($0)?.intValue ?? 0) != 0 } ?? true
+        snap.skewMS = number(d["k"] ?? d["skew_ms"])?.intValue ?? 0
+        snap.frameAt = frameDate
+        snap.updatedAt = fetchedAt
+        snap.rawPreview = String(trimmed.prefix(120))
+
+        // 外部字段（预测/天气/太阳）单独一次小模板；失败不阻断主帧，标记 externalsLoaded=false 交给 Store 沿用上一帧
+        snap.externalsLoaded = false
+        if let ext = try? await postTemplate(SolarConfig.externalEntities) {
+            HAClient.applyExternals(ext, to: &snap)
+            snap.externalsLoaded = true
+        }
+        return snap
+    }
+
+    /// 兼容路径（旧固件没有 solar_snapshot 实体）：带时间戳的 25 项模板，逐字段自证。
+    private func fetchLegacySolar(fetchedAt: Date) async throws -> SolarData {
         let text = try await postTemplate(SolarConfig.mainEntities)
-        let parsed = SolarData.parse(text, fetchedAt: now)
+        let parsed = SolarData.parse(text, fetchedAt: fetchedAt)
         if parsed.isEmptyReading {
             throw HAError.unexpectedBody(String(text.prefix(100)))
         }
-        Self.saveCache(text, at: now)
+        Self.saveCache(parsed)
         return parsed
+    }
+
+    /// 解析 5 项外部字段的「值|时间戳」小模板并合并进帧
+    private static func applyExternals(_ text: String, to s: inout SolarData) {
+        let parts = text.split(separator: "|", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        func val(_ i: Int) -> String { let k = i * 2; return k < parts.count ? parts[k] : "" }
+        func num(_ i: Int, _ unit: String) -> Double? {
+            let r = val(i)
+            guard r != "unknown", r != "unavailable", r != "None", !r.isEmpty, let v = Double(r) else { return nil }
+            return Sanity.check(v, unit: unit)
+        }
+        s.forecastToday = num(0, "kWh")
+        s.forecastRemaining = num(1, "kWh")
+        s.forecastTomorrow = num(2, "kWh")
+        let w = val(3)
+        if w != "unknown", w != "unavailable", w != "None", !w.isEmpty { s.weatherRaw = w }
+        let u = val(4)
+        if u != "unknown", u != "unavailable", u != "None", !u.isEmpty { s.sunState = u }
+    }
+
+    private static let isoFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+    /// HA last_updated 形如 "2026-12-20T06:15:02.123456+00:00"
+    static func parseHAStamp(_ s: String?) -> Date? {
+        guard let s, !s.isEmpty else { return nil }
+        return isoFrac.date(from: s) ?? isoPlain.date(from: s)
     }
 
     /// 调 weather.get_forecasts 取未来 4 小时的天气状况，逗号分隔返回（由调用方按 10 分钟节流）
@@ -990,5 +1169,113 @@ struct HAClient {
 
         let newest = ordered.compactMap { stamp($0) }.max() ?? Date(timeIntervalSince1970: 0)
         return DeviceDetail(sections: sections, cells: cells, note: note, sampledAt: newest)
+    }
+}
+
+// MARK: - 启动缓存模型（整帧 Codable，快照路径 / 模板路径共用）
+
+/// 冷启动缓存：把 SolarData 全量字段编码成 JSON 存 UserDefaults。
+/// 解析/格式演化都只在这一个结构里，不再存原始模板串（原始串格式一改就整段错位）。
+private struct CachedSolar: Codable {
+    var pv1: Double?
+    var pv1Voltage: Double?
+    var pv1Current: Double?
+    var pvTotal: Double?
+    var load: Double?
+    var soc: Double?
+    var charge: Double?
+    var discharge: Double?
+    var grid: Double?
+    var dailyCharge: Double?
+    var dailyDischarge: Double?
+    var dailyPv: Double?
+    var totalPv: Double?
+    var forecastToday: Double?
+    var forecastRemaining: Double?
+    var forecastTomorrow: Double?
+    var weatherRaw: String
+    var inverterTemp: Double?
+    var inverterStatus: String
+    var warningCode: String
+    var sunState: String
+    var forecastConditions: String
+    var updatedAt: Date
+    var bmsCharging: Bool?
+    var bmsDischarging: Bool?
+    var capacityAh: Double?
+    var seq: Int
+    var partial: Bool
+    var skewMS: Int
+    var frameAt: Date?
+    var fastSkew: TimeInterval?
+
+    init(_ s: SolarData) {
+        pv1 = s.pv1
+        pv1Voltage = s.pv1Voltage
+        pv1Current = s.pv1Current
+        pvTotal = s.pvTotal
+        load = s.load
+        soc = s.soc
+        charge = s.charge
+        discharge = s.discharge
+        grid = s.grid
+        dailyCharge = s.dailyCharge
+        dailyDischarge = s.dailyDischarge
+        dailyPv = s.dailyPv
+        totalPv = s.totalPv
+        forecastToday = s.forecastToday
+        forecastRemaining = s.forecastRemaining
+        forecastTomorrow = s.forecastTomorrow
+        weatherRaw = s.weatherRaw
+        inverterTemp = s.inverterTemp
+        inverterStatus = s.inverterStatus
+        warningCode = s.warningCode
+        sunState = s.sunState
+        forecastConditions = s.forecastConditions
+        updatedAt = s.updatedAt
+        bmsCharging = s.bmsCharging
+        bmsDischarging = s.bmsDischarging
+        capacityAh = s.capacityAh
+        seq = s.seq
+        partial = s.partial
+        skewMS = s.skewMS
+        frameAt = s.frameAt
+        fastSkew = s.fastSkew
+    }
+
+    func solar() -> SolarData {
+        var s = SolarData.empty
+        s.pv1 = pv1
+        s.pv1Voltage = pv1Voltage
+        s.pv1Current = pv1Current
+        s.pvTotal = pvTotal
+        s.load = load
+        s.soc = soc
+        s.charge = charge
+        s.discharge = discharge
+        s.grid = grid
+        s.dailyCharge = dailyCharge
+        s.dailyDischarge = dailyDischarge
+        s.dailyPv = dailyPv
+        s.totalPv = totalPv
+        s.forecastToday = forecastToday
+        s.forecastRemaining = forecastRemaining
+        s.forecastTomorrow = forecastTomorrow
+        s.weatherRaw = weatherRaw
+        s.inverterTemp = inverterTemp
+        s.inverterStatus = inverterStatus
+        s.warningCode = warningCode
+        s.sunState = sunState
+        s.forecastConditions = forecastConditions
+        s.updatedAt = updatedAt
+        s.bmsCharging = bmsCharging
+        s.bmsDischarging = bmsDischarging
+        s.capacityAh = capacityAh
+        s.seq = seq
+        s.partial = partial
+        s.skewMS = skewMS
+        s.frameAt = frameAt
+        s.fastSkew = fastSkew
+        return s
     }
 }

@@ -5,6 +5,7 @@ import SwiftUI
 struct DiagnosticsView: View {
     let baseURL: String
     let token: String
+    @ObservedObject var store: TelemetryStore
 
     @ObservedObject private var diag = DiagnosticsCenter.shared
     @State private var testing = false
@@ -27,6 +28,45 @@ struct DiagnosticsView: View {
 
     var body: some View {
         Form {
+            Section {
+                let log = store.frameLog
+                let accepted = log.filter { $0.accepted }.count
+                let partialCount = log.filter { $0.verdict == "本轮未采齐" }.count
+                if log.isEmpty {
+                    Text("还没有收到过数据帧")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Palette.dim)
+                } else {
+                    row("最近 \(log.count) 帧", "通过 \(accepted) · 拦截 \(log.count - accepted)", warn: accepted < log.count)
+                    row("未采齐（partial）", "\(partialCount) 帧", warn: partialCount > 0)
+                    ForEach(log.prefix(8)) { e in
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack {
+                                Text("\(e.kind) #\(e.seq)")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(Palette.text)
+                                Spacer()
+                                Text(e.verdict)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(e.accepted ? Palette.dim : Palette.accent)
+                            }
+                            Text(e.detail)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Palette.dim)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            Text(e.at.formatted(date: .omitted, time: .standard))
+                                .font(.system(size: 10))
+                                .foregroundStyle(Palette.sub)
+                        }
+                    }
+                }
+            } header: {
+                Text("快照回放")
+            } footer: {
+                Text("最近 120 帧的通过/拦截记录。拦截时界面保留上一帧，头部显示「同步中…」。")
+            }
+
             Section("连接方式") {
                 row("当前通道",
                     HTTPClient.usingFallback ? "自研实现（降级）" : "URLSession（连接池）",

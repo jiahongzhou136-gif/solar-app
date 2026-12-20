@@ -1,17 +1,17 @@
 import Foundation
 import SwiftUI
 
-// MARK: - 一致性门闸（兼容期：固件尚未成帧发布时，在 App 侧挡住撕裂帧）
+// MARK: - 一致性门闸
 
-/// 判定一帧能不能上屏。判据两条，都来自实测（3 小时、10800 个 1 秒截面）：
+/// 判据按数据来源分两条：
 ///
-/// 1. **能量平衡残差**：`|pv1 + 购电 + 放电 − 负载 − 充电 − 馈电| ≤ max(120W, 8% 负载)`。
-///    这是撕裂帧的直接特征：字段来自不同扫描周期时供需对不上。实测拦掉约 11.5% 的截面，
-///    被拦后保留上一帧，界面不跳数、不显示半新半旧的数字。
-/// 2. **关键字段时间偏斜 ≤ 8s**：兜底极端混帧。阈值不能小——本机 7 段 Modbus 扫描带跳段调度，
-///    同一轮内各字段的真实落盘跨度就有 5~6s，阈值设 3.5s 会把正常帧全拒掉（实测通过率只剩 43%）。
+/// **网关成帧（P1 起，常态）**：`seq/partial/skew_ms` 由采集端给出，一帧就是一轮扫描，App 不再靠猜。
+///   - `partial=true`（四段没在 4s 内到齐）→ 拒收，保留上一帧；
+///   - 残差兜底：完整帧跨 1.8~2.9s 采集，若正处在快的斜坡上仍可能瞬时对不上账 → 残差超容差也拒收。
 ///
-/// 固件按架构方案发布带 seq 的整帧后，这一层只保留 seq 单调与新鲜度检查（见文档 §3.5）。
+/// **模板兼容路径（旧固件无 solar_snapshot 实体）**：沿用 P0 实测标定的经验门闸：
+///   - 残差 ≤ max(120W, 8% 负载)（实测拦 11.5% 截面）；
+///   - 关键字段刚变化部分的时间偏斜 ≤ 8s（合法扫描跨度 5~6s，阈值不能更小）。
 enum ConsistencyGate {
     static let maxSkew: TimeInterval = 8.0
     static let minTolerance: Double = 120
@@ -20,6 +20,13 @@ enum ConsistencyGate {
     /// 返回 nil = 通过；非 nil = 拒绝原因（直接给界面做「同步中…」文案）
     static func judge(_ s: SolarData) -> String? {
         if s.isEmptyReading { return "无数据" }
+        if s.isGatewayFrame {
+            if s.partial { return "本轮未采齐" }
+            if let r = s.residual, abs(r) > s.balanceTolerance {
+                return "能量不平衡 \(Int(r.rounded()))W"
+            }
+            return nil
+        }
         guard let r = s.residual else { return "功率字段缺失" }
         let tol = max(minTolerance, toleranceRatio * (s.load ?? 0))
         if abs(r) > tol { return "能量不平衡 \(Int(r.rounded()))W" }
@@ -28,10 +35,24 @@ enum ConsistencyGate {
     }
 }
 
+// MARK: - 诊断：帧回放记录
+
+/// 最近若干帧的判决记录（诊断页「快照回放」展示）。只保留摘要，不存整帧。
+struct FrameLogEntry: Identifiable, Equatable {
+    let id = UUID()
+    let at: Date
+    let seq: String
+    let kind: String
+    let verdict: String
+    let detail: String
+    let accepted: Bool
+}
+
 // MARK: - 遥测 Store：全 App 唯一的取数者
 
 /// 主界面、详情页、电池卡、小组件全部读同一份数据。
-/// - 主快照：每 2 秒读一次带时间戳的主模板，过门闸后才替换 `snapshot`
+/// - 主快照：每 2 秒读一次 `sensor..._solar_snapshot`（1 条状态 = 一整帧 JSON）；旧固件自动退回带时间戳模板
+/// - 网关帧按 `seq` 去重、按 `partial` / 残差拒收；被拒时保留上一帧，界面显示「同步中…」
 /// - 详情：详情页只「声明自己在看哪个设备」，由本 Store 代为轮询，不再自己起定时器
 /// - 天气：10 分钟一次，后台取回后合并，不阻塞主轮询
 @MainActor
@@ -44,6 +65,8 @@ final class TelemetryStore: ObservableObject {
     @Published private(set) var holdReason: String?
     /// 是否已经成功读到过至少一帧（区分「正在读取」与「暂无数据」）
     @Published private(set) var didEverLoad = false
+    /// 诊断页回放：最近最多 120 条帧判决
+    @Published private(set) var frameLog: [FrameLogEntry] = []
 
     @Published private(set) var detail: DeviceDetail?
     @Published private(set) var detailError: String?
@@ -58,6 +81,9 @@ final class TelemetryStore: ObservableObject {
     private var rainConditions = ""
     private var lastWeatherAt = Date(timeIntervalSince1970: 0)
     private var weatherBusy = false
+    private var lastLogKey = ""
+    /// 网关帧长时间不前进（同 seq 超过该秒数）判陈旧
+    private static let staleAfter: TimeInterval = 25
 
     // MARK: 生命周期
 
@@ -76,6 +102,7 @@ final class TelemetryStore: ObservableObject {
             holdReason = nil
             snapshot = .empty
             didEverLoad = false
+            frameLog = []
         }
     }
 
@@ -85,7 +112,7 @@ final class TelemetryStore: ObservableObject {
     /// 幂等：只允许一个轮询循环
     func start() {
         guard loopTask == nil else { return }
-        // 冷启动先用上次缓存渲染（时间戳是缓存的真实写入时刻）
+        // 冷启动先用上次缓存渲染（时间戳是缓存的真实读取时刻）
         if snapshot.isEmptyReading, let cached = HAClient.cachedSolar() {
             snapshot = cached
         }
@@ -112,17 +139,26 @@ final class TelemetryStore: ObservableObject {
 
         do {
             let fresh = try await client.fetchSolar()
-            let judged = fresh.withForecastConditions(rainConditions)
             failures = 0
             errorText = nil
             didEverLoad = true
 
-            if let reason = ConsistencyGate.judge(judged) {
-                // 撕裂帧：不覆盖 snapshot，保留上一帧，只挂「同步中」原因
-                holdReason = reason
+            let judged = fresh
+                .withForecastConditions(rainConditions)
+                .fillingExternals(from: snapshot)
+
+            if judged.isGatewayFrame {
+                applyGatewayFrame(judged)
             } else {
-                holdReason = nil
-                snapshot = judged
+                if let reason = ConsistencyGate.judge(judged) {
+                    // 撕裂帧：不覆盖 snapshot，保留上一帧，只挂「同步中」原因
+                    holdReason = reason
+                    logFrame(judged, verdict: reason, accepted: false)
+                } else {
+                    holdReason = nil
+                    if judged != snapshot { snapshot = judged }
+                    logFrame(judged, verdict: "通过", accepted: true)
+                }
             }
             scheduleWeather(client)
         } catch {
@@ -138,6 +174,73 @@ final class TelemetryStore: ObservableObject {
         if detailKind != nil {
             await tickDetail()
         }
+    }
+
+    /// 网关成帧的落盘规则（P2 核心）：
+    /// 1) 残差超容差 → 拒收（帧内跨 1.8~2.9s，斜坡上仍会瞬时对不上）
+    /// 2) 同 seq（2s 轮询比 ~5s 帧快，重复读到同一帧）→ 不算异常；仅当帧长时间不前进才判陈旧
+    /// 3) 比当前帧更旧的乱序帧 → 忽略
+    /// 4) partial=true（一轮没采齐）→ 拒收，保留上一帧
+    /// 5) 其余：新完整帧，替换 snapshot
+    private func applyGatewayFrame(_ frame: SolarData) {
+        if let r = frame.residual, abs(r) > frame.balanceTolerance {
+            let reason = "能量不平衡 \(Int(r.rounded()))W"
+            holdReason = reason
+            logFrame(frame, verdict: reason, accepted: false)
+            return
+        }
+        if frame.seq == snapshot.seq, snapshot.isGatewayFrame {
+            let age = frame.frameAt.map { Date().timeIntervalSince($0) } ?? 0
+            if age > Self.staleAfter {
+                let reason = "快照 \(Int(age))s 未更新"
+                holdReason = reason
+                logFrame(frame, verdict: reason, accepted: false)
+            } else {
+                holdReason = nil
+            }
+            return
+        }
+        if snapshot.isGatewayFrame, let nf = frame.frameAt, let of = snapshot.frameAt, nf < of {
+            return
+        }
+        if frame.partial {
+            let reason = "本轮未采齐"
+            holdReason = reason
+            logFrame(frame, verdict: reason, accepted: false)
+            return
+        }
+        holdReason = nil
+        snapshot = frame
+        logFrame(frame, verdict: "通过", accepted: true)
+    }
+
+    /// 写诊断回放。同样内容（同 seq + 同判决 + 同关键读数）不重复记，避免 2 秒轮询灌满缓冲。
+    private func logFrame(_ f: SolarData, verdict: String, accepted: Bool) {
+        let verdictKey = verdict.contains("未更新") ? "快照陈旧" : verdict
+        let fp = "\(Int((f.pv1 ?? -1).rounded())),\(Int((f.load ?? -1).rounded())),\(Int((f.grid ?? -1).rounded())),\(Int((f.charge ?? -1).rounded())),\(Int((f.discharge ?? -1).rounded()))"
+        let key = "\(f.seq)|\(accepted)|\(verdictKey)|\(fp)"
+        if key == lastLogKey { return }
+        lastLogKey = key
+
+        let residualText = f.residual.map { String(format: "%.0fW", $0) } ?? "--"
+        let detail: String
+        if f.isGatewayFrame {
+            detail = "seq \(f.seq) · skew \(f.skewMS)ms · 残差 \(residualText) · PV1 \(fmt(f.pv1)) / 负载 \(fmt(f.load))"
+        } else {
+            detail = "模板路径 · 残差 \(residualText) · 偏斜 \(f.fastSkew.map { String(format: "%.1fs", $0) } ?? "--")"
+        }
+        let entry = FrameLogEntry(at: Date(),
+                                  seq: f.isGatewayFrame ? "\(f.seq)" : "模板",
+                                  kind: f.isGatewayFrame ? "网关帧" : "模板",
+                                  verdict: verdictKey,
+                                  detail: detail,
+                                  accepted: accepted)
+        frameLog.insert(entry, at: 0)
+        if frameLog.count > 120 { frameLog.removeLast(frameLog.count - 120) }
+    }
+
+    private func fmt(_ v: Double?) -> String {
+        v.map { String(format: "%.0f", $0) } ?? "--"
     }
 
     // MARK: 降雨预报（10 分钟一次，不阻塞主轮询）

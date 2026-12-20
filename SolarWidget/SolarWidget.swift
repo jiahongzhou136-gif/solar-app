@@ -111,7 +111,47 @@ struct SolarTimeline: TimelineProvider {
         }
     }
 
+    /// 优先读网关成帧实体：一条状态 = 一整帧 JSON（与 App 同一份数据）。
+    /// 返回 nil 表示该实体不存在 / 还没出 complete 帧 → 退回旧路径。
+    private func fetchSnapshot() async -> WidgetData? {
+        let entity = "sensor.guang_fu_ben_di_wang_guan_solar_snapshot"
+        guard let url = URL(string: "\(SharedConfig.url)/api/states/\(entity)") else { return nil }
+        guard let raw = try? await WidgetHTTP.get(url, token: SharedConfig.token),
+              let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+              let state = obj["state"] as? String,
+              state != "unknown", state != "unavailable",
+              let data = state.data(using: .utf8),
+              let j = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (j["s"] ?? j["seq"]) is NSNumber else { return nil }
+        // p: 0/1（紧凑帧）；兼容旧 partial 字段
+        let partial = ((j["p"] ?? j["partial"]) as? NSNumber)?.doubleValue ?? 1
+        if partial != 0 { return nil }
+        func num(_ keys: [String]) -> Double? {
+            for k in keys {
+                if let x = j[k], !(x is NSNull), let n = x as? NSNumber { return n.doubleValue }
+            }
+            return nil
+        }
+        var d = WidgetData.empty
+        if let v = num(["v1", "pv1"]), abs(v) <= 30000 { d.pv = v }                    // 与 App 同口径：PV1
+        if let v = num(["l", "load"]), abs(v) <= 30000 { d.load = v }
+        if let v = num("soc"), (0...100).contains(v) { d.soc = v }
+        if let v = num(["dp", "daily_pv"]), (0...1_000_000).contains(v) { d.daily = v }
+        if let v = num(["c", "chg"]), abs(v) <= 30000 { d.charge = v }
+        if let v = num(["d", "dis"]), abs(v) <= 30000 { d.discharge = v }
+        if let v = num(["dc", "daily_chg"]), (0...1_000_000).contains(v) { d.dailyCharge = v }
+        if let v = num(["g", "grid"]), abs(v) <= 30000 { d.grid = v }
+        d.updated = Date()
+        return d
+    }
+
+    /// 旧固件兜底：一次 GET /api/states 取整份状态机（同一瞬间）。
     private func fetchViaStates() async -> WidgetData {
+        if let snap = await fetchSnapshot() { return snap }
+        return await fetchViaStatesLegacy()
+    }
+
+    private func fetchViaStatesLegacy() async -> WidgetData {
         // 一次 GET /api/states 取回整份状态机（同一瞬间），不再连发 8 个单实体请求。
         // 之前 8 次请求落在 8 个不同时刻，8 个格子互相来自不同采集周期，读数前后对不上。
         guard let url = URL(string: "\(SharedConfig.url)/api/states") else { return .empty }
