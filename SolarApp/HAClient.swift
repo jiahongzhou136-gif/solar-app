@@ -11,11 +11,12 @@ enum SolarConfig {
     /// P1 网关成帧实体：一条 text_sensor 状态 = 一整帧 JSON（seq/skew/partial + 主界面网关字段）
     static let snapshotEntity = "sensor.guang_fu_ben_di_wang_guan_solar_snapshot"
 
-    /// 不走网关的字段（Solcast / 天气 / 太阳）：快照路径下单独用一次小模板取，不参与一致性门闸
+    /// 不走网关的字段（Forecast.Solar 预测 / 天气 / 太阳）：快照路径下单独用一次小模板取，不参与一致性门闸
+    /// 预测源 2026-12-20 从 Solcast 换成 Forecast.Solar（HA 里按 9×660W=5.94kWp、倾角 15°、方位 220° 重配）
     static let externalEntities: [String] = [
-        "sensor.solcast_pv_forecast_forecast_today",
-        "sensor.solcast_pv_forecast_forecast_remaining_today",
-        "sensor.solcast_pv_forecast_forecast_tomorrow",
+        "sensor.energy_production_today",
+        "sensor.energy_production_today_remaining",
+        "sensor.energy_production_tomorrow",
         "weather.forecast_wo_de_jia",
         "sun.sun",
     ]
@@ -35,9 +36,9 @@ enum SolarConfig {
         prefix + "daily_battery_discharge_energy",     // 10
         prefix + "daily_pv_energy",                    // 11
         prefix + "total_pv_energy",                    // 12
-        "sensor.solcast_pv_forecast_forecast_today",             // 13
-        "sensor.solcast_pv_forecast_forecast_remaining_today",   // 14
-        "sensor.solcast_pv_forecast_forecast_tomorrow",          // 15
+        "sensor.energy_production_today",                        // 13  Forecast.Solar（5.94kWp/15°/220°）
+        "sensor.energy_production_today_remaining",              // 14
+        "sensor.energy_production_tomorrow",                     // 15
         "weather.forecast_wo_de_jia",                            // 16
         prefix + "inverter_temperature",               // 17
         prefix + "inverter_status_raw",                // 18
