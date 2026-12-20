@@ -733,7 +733,10 @@ struct HAClient {
     func fetchHourlyConditions() async throws -> String {
         guard !baseURL.isEmpty, !token.isEmpty else { throw HAError.notConfigured }
         let base = HAClient.normalize(baseURL)
-        guard let url = URL(string: base + "/api/services/weather/get_forecasts") else {
+        // HA 2023.9+ 起返回响应的服务必须显式带 ?return_response，否则一律 400：
+        // "Service call requires responses but caller did not ask for responses"。
+        // 旧代码一直漏了这个参数，try? 把 400 吞了，导致「多久有雨」提示从来没显示过。
+        guard let url = URL(string: base + "/api/services/weather/get_forecasts?return_response") else {
             throw HAError.badURL
         }
         let body = try JSONSerialization.data(withJSONObject: [

@@ -204,7 +204,9 @@ struct ContentView: View {
                 ForecastTrendSheet(baseURL: haURL,
                                    token: haToken,
                                    todayKWh: data.forecastToday,
-                                   tomorrowKWh: data.forecastTomorrow)
+                                   tomorrowKWh: data.forecastTomorrow,
+                                   actualTodayKWh: data.dailyPv,
+                                   remainingKWh: data.forecastRemaining)
             }
         }
         .preferredColorScheme(.dark)

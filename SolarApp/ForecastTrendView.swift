@@ -38,7 +38,8 @@ final class ForecastTrendStore: ObservableObject {
         if !points.isEmpty { days = points }
     }
 
-    func load(baseURL: String, token: String, todayKWh: Double?, tomorrowKWh: Double?) async {
+    func load(baseURL: String, token: String, todayKWh: Double?, tomorrowKWh: Double?,
+              actualTodayKWh: Double? = nil, remainingKWh: Double? = nil) async {
         if let cached = Self.cachedDays(), cached.count >= 5 {
             days = cached
             usingExternal = cached.contains { $0.estimated }
@@ -89,9 +90,15 @@ final class ForecastTrendStore: ObservableObject {
             formatter.locale = Locale(identifier: "en_US_POSIX")
             formatter.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
 
-            // 用 Solcast 已有数据反推「每单位辐射量对应多少 kWh」
+            // 反推「每单位辐射量对应多少 kWh」。
+            // 旧算法用「今日 Solcast 预计 ÷ 今日 Open-Meteo 辐射」：今天两家上游互相打架
+            // （Solcast 按晴天给 16.2 kWh，Open-Meteo 按阴天只给 2.26 kWh/m²），scale 被抬到 7.15，
+            // 后面 5 天全部虚高 2~3 倍。改为锚定「今日实测已发 + 今日剩余预测」，把系数钉在真实电站上。
             var scale: Double?
-            if let today = todayKWh, today > 0.05, let r0 = radKWh.first ?? nil, r0 > 0.05 {
+            if let actual = actualTodayKWh, let remaining = remainingKWh,
+               let r0 = radKWh.first ?? nil, r0 > 0.05, actual + remaining > 0.05 {
+                scale = (actual + remaining) / r0
+            } else if let today = todayKWh, today > 0.05, let r0 = radKWh.first ?? nil, r0 > 0.05 {
                 scale = today / r0
             } else if let tomorrow = tomorrowKWh, tomorrow > 0.05,
                       radKWh.count > 1, let r1 = radKWh[1], r1 > 0.05 {
@@ -161,6 +168,8 @@ final class ForecastTrendStore: ObservableObject {
     private static func cachedDays() -> [ForecastDayPoint]? {
         let stamp = UserDefaults.standard.double(forKey: cacheStampKey)
         guard stamp > 0, Date().timeIntervalSince1970 - stamp < cacheTTL else { return nil }
+        // 跨午夜作废：缓存里的第 0/1 项写死了「今天/明天」标签，隔天再拿出来会把昨天当今天
+        guard Calendar.current.isDateInToday(Date(timeIntervalSince1970: stamp)) else { return nil }
         guard let data = UserDefaults.standard.data(forKey: cacheKey),
               let list = try? JSONDecoder().decode([ForecastDayPoint].self, from: data),
               !list.isEmpty else { return nil }
@@ -181,6 +190,8 @@ struct ForecastTrendSheet: View {
     let token: String
     let todayKWh: Double?
     let tomorrowKWh: Double?
+    var actualTodayKWh: Double? = nil
+    var remainingKWh: Double? = nil
 
     @StateObject private var store = ForecastTrendStore()
     @Environment(\.dismiss) private var dismiss
@@ -225,7 +236,9 @@ struct ForecastTrendSheet: View {
             await store.load(baseURL: baseURL,
                              token: token,
                              todayKWh: todayKWh,
-                             tomorrowKWh: tomorrowKWh)
+                             tomorrowKWh: tomorrowKWh,
+                             actualTodayKWh: actualTodayKWh,
+                             remainingKWh: remainingKWh)
         }
     }
 
@@ -311,7 +324,7 @@ struct ForecastTrendSheet: View {
 
     private var footnote: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("前 2 天来自 Solcast；第 3 天起按今日实测反推，只用来看趋势")
+            Text("前 2 天来自 Solcast；第 3 天起按「今日已发 + 剩余预测」折算每单位辐射产出，只用来看趋势")
             if store.usingExternal {
                 Text("≈ 表示估算值，第 3 天后误差可能超过 ±30%")
             }
@@ -334,7 +347,8 @@ struct ForecastTrendSheet: View {
             Button("重试") {
                 Task {
                     await store.load(baseURL: baseURL, token: token,
-                                     todayKWh: todayKWh, tomorrowKWh: tomorrowKWh)
+                                     todayKWh: todayKWh, tomorrowKWh: tomorrowKWh,
+                                     actualTodayKWh: actualTodayKWh, remainingKWh: remainingKWh)
                 }
             }
             .font(.system(size: 12, weight: .semibold))
