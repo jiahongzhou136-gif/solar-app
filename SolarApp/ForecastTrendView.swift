@@ -105,6 +105,16 @@ final class ForecastTrendStore: ObservableObject {
                 scale = tomorrow / r1
             }
 
+            // 把 Forecast.Solar 的预测锚到实测上：ratio =（今日已发 + 剩余）÷ 今日预计。
+            // 明天原本给原始预测 20.2，而第 3 天起按实测折算给 ~12，两天辐射几乎一样却断层 40%；
+            // 明天也乘同一 ratio，整周形状才一致（站点配置/发电异常导致 ratio 明显小于 1 时能看到全周等比例缩）。
+            let realizedRatio: Double? = {
+                guard let a = actualTodayKWh, let rem = remainingKWh,
+                      let today = todayKWh, today > 0.05, a + rem > 0.05 else { return nil }
+                let r = (a + rem) / today
+                return (0.02...1.5).contains(r) ? r : nil
+            }()
+
             var points: [ForecastDayPoint] = []
             for i in 0..<min(7, timeList.count) {
                 let date = formatter.date(from: timeList[i])
@@ -113,7 +123,8 @@ final class ForecastTrendStore: ObservableObject {
                 if i == 0, let today = todayKWh, today > 0.05 {
                     kwh = today; estimated = false
                 } else if i == 1, let tomorrow = tomorrowKWh, tomorrow > 0.05 {
-                    kwh = tomorrow; estimated = false
+                    kwh = tomorrow * (realizedRatio ?? 1)
+                    estimated = realizedRatio != nil
                 } else if let s = scale, let r = radKWh[i] {
                     kwh = r * s; estimated = true
                 } else {
@@ -324,7 +335,7 @@ struct ForecastTrendSheet: View {
 
     private var footnote: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("前 2 天来自 Solcast；第 3 天起按「今日已发 + 剩余预测」折算每单位辐射产出，只用来看趋势")
+            Text("今天/明天来自 Forecast.Solar，明天起按「今日已发 + 剩余预测」的实测比例折算；第 3 天起按单位辐射估算，只看趋势")
             if store.usingExternal {
                 Text("≈ 表示估算值，第 3 天后误差可能超过 ±30%")
             }

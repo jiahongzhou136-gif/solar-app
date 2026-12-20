@@ -61,8 +61,10 @@ final class TelemetryStore: ObservableObject {
     @Published private(set) var snapshot: SolarData = .empty
     /// 网络/HTTP 层错误（红字）
     @Published private(set) var errorText: String?
-    /// 收到回包但被门闸拒了（黄字「同步中…」，画面保留上一帧）
+    /// 收到回包但被门闸拒了（原因；界面只在持续未通过 ≥8s 后才变黄）
     @Published private(set) var holdReason: String?
+    /// 持续被拒超过迟滞阈值 → 才在头部显示黄字「同步中…」。单次 partial（常态 ~20%）不再闪黄。
+    @Published private(set) var syncing = false
     /// 是否已经成功读到过至少一帧（区分「正在读取」与「暂无数据」）
     @Published private(set) var didEverLoad = false
     /// 诊断页回放：最近最多 120 条帧判决
@@ -84,6 +86,9 @@ final class TelemetryStore: ObservableObject {
     private var lastLogKey = ""
     /// 网关帧长时间不前进（同 seq 超过该秒数）判陈旧
     private static let staleAfter: TimeInterval = 25
+    /// 连续被拒多久才亮黄字：20 分钟历史里 partial 占比 ~23%、单次驻留约 4s，单次/连续两次不该闪黄
+    private static let syncHysteresis: TimeInterval = 8
+    private var holdSince: Date?
 
     // MARK: 生命周期
 
@@ -100,10 +105,37 @@ final class TelemetryStore: ObservableObject {
         if !nowConfigured {
             errorText = nil
             holdReason = nil
+            holdSince = nil
+            syncing = false
             snapshot = .empty
             didEverLoad = false
             frameLog = []
         }
+    }
+
+    // MARK: 同步提示迟滞
+
+    /// 记录一次被拒：保留上一帧数值；只有从首次被拒起持续 ≥8s 仍未通过，才把头部变黄
+    private func markHold(_ reason: String) {
+        holdReason = reason
+        if holdSince == nil { holdSince = Date() }
+        evaluateSync()
+    }
+
+    private func clearHold() {
+        holdReason = nil
+        holdSince = nil
+        if syncing { syncing = false }
+    }
+
+    /// 每轮 tick 末尾调用：时间到了但中间没有再被拒，也要把黄字点亮
+    private func evaluateSync() {
+        guard let since = holdSince else {
+            if syncing { syncing = false }
+            return
+        }
+        let on = Date().timeIntervalSince(since) >= Self.syncHysteresis
+        if syncing != on { syncing = on }
     }
 
     private var lastURL = ""
@@ -152,10 +184,10 @@ final class TelemetryStore: ObservableObject {
             } else {
                 if let reason = ConsistencyGate.judge(judged) {
                     // 撕裂帧：不覆盖 snapshot，保留上一帧，只挂「同步中」原因
-                    holdReason = reason
+                    markHold(reason)
                     logFrame(judged, verdict: reason, accepted: false)
                 } else {
-                    holdReason = nil
+                    clearHold()
                     if judged != snapshot { snapshot = judged }
                     logFrame(judged, verdict: "通过", accepted: true)
                 }
@@ -167,10 +199,11 @@ final class TelemetryStore: ObservableObject {
             // 连续失败才清空旧读数，避免长期停在固定数字误导
             if failures >= 3, !snapshot.isEmptyReading {
                 snapshot = .empty
-                holdReason = nil
+                clearHold()
             }
         }
 
+        evaluateSync()
         if detailKind != nil {
             await tickDetail()
         }
@@ -185,7 +218,7 @@ final class TelemetryStore: ObservableObject {
     private func applyGatewayFrame(_ frame: SolarData) {
         if let r = frame.residual, abs(r) > frame.balanceTolerance {
             let reason = "能量不平衡 \(Int(r.rounded()))W"
-            holdReason = reason
+            markHold(reason)
             logFrame(frame, verdict: reason, accepted: false)
             return
         }
@@ -193,10 +226,10 @@ final class TelemetryStore: ObservableObject {
             let age = frame.frameAt.map { Date().timeIntervalSince($0) } ?? 0
             if age > Self.staleAfter {
                 let reason = "快照 \(Int(age))s 未更新"
-                holdReason = reason
+                markHold(reason)
                 logFrame(frame, verdict: reason, accepted: false)
             } else {
-                holdReason = nil
+                clearHold()
             }
             return
         }
@@ -205,11 +238,11 @@ final class TelemetryStore: ObservableObject {
         }
         if frame.partial {
             let reason = "本轮未采齐"
-            holdReason = reason
+            markHold(reason)
             logFrame(frame, verdict: reason, accepted: false)
             return
         }
-        holdReason = nil
+        clearHold()
         snapshot = frame
         logFrame(frame, verdict: "通过", accepted: true)
     }

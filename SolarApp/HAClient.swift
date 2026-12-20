@@ -317,9 +317,7 @@ enum DeviceKind: String, CaseIterable, Identifiable, Hashable {
 
         case .inverter:
             return [FieldGroup(title: "实时运行", fields: [
-                // 与面板 _inverterPowerKey() 一致：有 inverter_output_power 用它，否则退回 load_power
-                .init(label: "输出 / 负载", entity: p + "inverter_output_power", unit: "W", digits: 0,
-                      deriveFrom: p + "load_power", derive: .fallback),
+                // 现场逆变器无交流输出/负载寄存器：不再借用 load_power（会造成与「住宅负载」同值却叫输出）
                 .init(label: "逆变器温度", entity: p + "inverter_temperature", unit: "°C", digits: 1),
                 .init(label: "Bus1 内部电压", entity: p + "bus1_voltage", unit: "V", digits: 1),
                 // 现场只有一个码寄存器，故障通道未接线；面板同样不显示该行

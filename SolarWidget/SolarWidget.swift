@@ -148,6 +148,9 @@ struct SolarTimeline: TimelineProvider {
     /// 旧固件兜底：一次 GET /api/states 取整份状态机（同一瞬间）。
     private func fetchViaStates() async -> WidgetData {
         if let snap = await fetchSnapshot() { return snap }
+        // 快照可能刚好落在 partial（未采齐）：等 1.5s 重试一次，避免直接退回 240KB 的整份 /api/states
+        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        if let snap = await fetchSnapshot() { return snap }
         return await fetchViaStatesLegacy()
     }
 

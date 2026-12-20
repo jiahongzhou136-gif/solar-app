@@ -237,7 +237,7 @@ struct ContentView: View {
                 Text(statusLine)
                     .font(Design.caption)
                     .foregroundStyle(store.errorText != nil ? Palette.danger
-                                     : (store.holdReason != nil ? Palette.accent : Palette.dim))
+                                     : (store.syncing ? Palette.accent : Palette.dim))
                     .lineLimit(2)
                     .minimumScaleFactor(0.75)
             }
@@ -263,8 +263,8 @@ struct ContentView: View {
             if let h = store.holdReason { return "等待首个完整帧…（\(h)）" }
             return store.didEverLoad ? "暂无数据，下拉刷新" : "正在读取…"
         }
-        // 被门闸拦下时保留上一帧，明确告诉用户这是「上次」的数，不是实时
-        if let h = store.holdReason {
+        // 被门闸拦下时保留上一帧，持续 ≥8s 才亮黄字，明确告诉用户这是「上次」的数，不是实时
+        if store.syncing, let h = store.holdReason {
             return "同步中… \(h) · 上次 \(Fmt.clock(data.updatedAt))"
         }
         return "更新于 \(Fmt.clock(data.updatedAt))"
@@ -1087,7 +1087,6 @@ struct LuminaHero: View {
                 buoy("电网", gridText, 0.233, 0.080, w: w, h: h)
                 buoy("光伏板", Fmt.watt(data.pv1), 0.807, 0.061, w: w, h: h)
                 loadBubble(Fmt.watt(data.load), 0.688, 0.378, w: w, h: h)
-                buoy("发电机", "0 W", 0.488, 0.934, w: w, h: h)
                 buoy("电池", batteryText, 0.873, 0.874, w: w, h: h)
             }
         }
@@ -1139,11 +1138,11 @@ struct LuminaHero: View {
         .position(x: w * xf, y: h * yf)
     }
 
-    /// 离网负载：雷凌原版白底圆角气泡（浅底 + 深色字）
+    /// 住宅负载：雷凌原版白底圆角气泡（浅底 + 深色字）
     private func loadBubble(_ value: String, _ xf: CGFloat, _ yf: CGFloat,
                             w: CGFloat, h: CGFloat) -> some View {
         VStack(spacing: 0) {
-            Text("离网负载")
+            Text("住宅负载")
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(Color(hex: 0x4A555F))
             Text(value)
@@ -1192,7 +1191,7 @@ private struct FlowBands: View {
 
     private var segs: [Seg] {
         [
-            // A 逆变器 → 住宅（离网负载）
+            // A 逆变器 → 住宅负载
             Seg(ny: 0.4597, nx0: 0.5523, nx1: 0.7189, blen: 0.0568, speed: 0.0605, on: loadOn, rev: false),
             // B 市电电表 ↔ 逆变器（取电向右，馈电向左）
             Seg(ny: 0.5370, nx0: 0.1847, nx1: 0.4279, blen: 0.0820, speed: 0.0995, on: gridOn, rev: gridRev),
@@ -1254,7 +1253,11 @@ struct ForecastBar: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
-                    Text("今日预计").foregroundStyle(Palette.dim)
+                    Text("已发").foregroundStyle(Palette.dim)
+                    Text(Fmt.kwh(data.dailyPv))
+                        .foregroundStyle(.white)
+                        .fontWeight(.semibold)
+                    Text("预计").foregroundStyle(Palette.dim)
                     Text(Fmt.kwh(data.forecastToday))
                         .foregroundStyle(.white)
                         .fontWeight(.semibold)
@@ -1263,7 +1266,7 @@ struct ForecastBar: View {
                         .foregroundStyle(.white)
                         .fontWeight(.semibold)
                 }
-                .font(.system(size: 14))
+                .font(.system(size: 13))
                 .lineLimit(1)
                 .minimumScaleFactor(0.75)
 
