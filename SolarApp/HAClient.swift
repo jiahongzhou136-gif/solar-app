@@ -54,6 +54,18 @@ enum SolarConfig {
             id.hasPrefix("raw:") ? String(id.dropFirst(4)) : "{{ states('\(id)') }}"
         }.joined(separator: "|")
     }
+
+    /// 带时间戳的模板：每个条目输出两段「值|last_updated 秒」，raw 条目的时间戳固定为 -1。
+    /// 时间戳直接进响应体，App 才能知道每个字段是几秒前变化的（不用再发第二个请求）。
+    /// 缺失实体写成 `is not none` 判空（`is defined` 对 None 仍为真，会报 UndefinedError）。
+    static func timedTemplate(_ ids: [String]) -> String {
+        ids.map { id in
+            if id.hasPrefix("raw:") {
+                return String(id.dropFirst(4)) + "|-1"
+            }
+            return "{{ states('\(id)') }}|{{ states['\(id)'].last_updated.timestamp() if states['\(id)'] is not none else 0 }}"
+        }.joined(separator: "|")
+    }
 }
 
 // MARK: - 错误
@@ -386,11 +398,16 @@ struct SolarData: Equatable {
     var sunState: String
     var forecastConditions: String
     var rawPreview: String
+    /// 这一帧的读取时刻（真实请求返回时刻；缓存命中时是写入缓存的时刻，不是解析时刻）
     var updatedAt: Date
     // 主模板顺带取回，卡片不再单独发请求
     var bmsCharging: Bool? = nil
     var bmsDischarging: Bool? = nil
     var capacityAh: Double? = nil
+    /// 关键功率字段各自的最后变化时刻（HA last_updated）
+    var fastAt: [String: Date] = [:]
+    /// 关键功率字段的最大时间偏斜（只统计最近 9 秒内刚变化过的字段；未变化的字段不参与）
+    var fastSkew: TimeInterval? = nil
 
     var weather: WeatherKind { WeatherKind.from(weatherRaw) }
 
@@ -422,10 +439,35 @@ struct SolarData: Equatable {
         return hour < 6 || hour >= 18
     }
 
+    // MARK: 派生口径（全 App 唯一算术入口，View 不得再自行判断充放/购馈）
+
     var batteryPower: Double? {
         guard charge != nil || discharge != nil else { return nil }
         return (charge ?? 0) - (discharge ?? 0)
     }
+
+    /// 充电中：充电通道为正、放电通道不为正（互斥，与 HA 面板 _derivedState 同口径）
+    var isCharging: Bool { (charge ?? 0) > 0 && (discharge ?? 0) <= 0 }
+    /// 放电中：放电通道为正、充电通道不为正
+    var isDischarging: Bool { (discharge ?? 0) > 0 && (charge ?? 0) <= 0 }
+
+    /// 购电 / 馈电拆分：市电净功率正值取电、负值馈电
+    var gridImport: Double? { grid.map { max($0, 0) } }
+    var gridExport: Double? { grid.map { max(-$0, 0) } }
+
+    /// 购电/馈电方向判定死区（W）：小于该值视作待机，不算取电也不算馈电
+    static let gridDeadband: Double = 50
+
+    /// 能量平衡残差（W）= 供给 − 需求 = pv1 + 购电 + 放电 − 负载 − 充电 − 馈电。
+    /// 只认 PV1：实测 pv_total_power 恒比 PV1 高约 292W 且不流过任何支路，不能进平衡表。
+    /// 任一核心字段缺失时返回 nil（不做猜测）。
+    var residual: Double? {
+        guard let pv = pv1, let l = load, let g = grid else { return nil }
+        return pv + max(g, 0) + (discharge ?? 0) - (l + (charge ?? 0) + max(-g, 0))
+    }
+
+    /// 残差容差：固定 120W 起步，负载越大按 8% 放宽（CT/采样误差随负载放大）
+    var balanceTolerance: Double { max(120, 0.08 * (load ?? 0)) }
 
     var isEmptyReading: Bool {
         pv1 == nil && load == nil && soc == nil && dailyPv == nil && forecastToday == nil
@@ -436,32 +478,59 @@ struct SolarData: Equatable {
         return min(max(d / f, 0), 1)
     }
 
-    static func parse(_ text: String) -> SolarData {
+    /// 只有真值变化的字段参与比较：读取时刻（updatedAt）与原始串预览不算差异
+    static func == (lhs: SolarData, rhs: SolarData) -> Bool {
+        lhs.pv1 == rhs.pv1 && lhs.pv1Voltage == rhs.pv1Voltage && lhs.pv1Current == rhs.pv1Current
+            && lhs.pvTotal == rhs.pvTotal && lhs.load == rhs.load && lhs.soc == rhs.soc
+            && lhs.charge == rhs.charge && lhs.discharge == rhs.discharge && lhs.grid == rhs.grid
+            && lhs.dailyCharge == rhs.dailyCharge && lhs.dailyDischarge == rhs.dailyDischarge
+            && lhs.dailyPv == rhs.dailyPv && lhs.totalPv == rhs.totalPv
+            && lhs.forecastToday == rhs.forecastToday && lhs.forecastRemaining == rhs.forecastRemaining
+            && lhs.forecastTomorrow == rhs.forecastTomorrow && lhs.weatherRaw == rhs.weatherRaw
+            && lhs.inverterTemp == rhs.inverterTemp && lhs.inverterStatus == rhs.inverterStatus
+            && lhs.warningCode == rhs.warningCode && lhs.sunState == rhs.sunState
+            && lhs.forecastConditions == rhs.forecastConditions
+            && lhs.bmsCharging == rhs.bmsCharging && lhs.bmsDischarging == rhs.bmsDischarging
+            && lhs.capacityAh == rhs.capacityAh && lhs.fastAt == rhs.fastAt && lhs.fastSkew == rhs.fastSkew
+    }
+
+    /// 解析带时间戳的主模板：每实体两段「值|last_updated 秒」，raw 条目第二段为 -1
+    static func parse(_ text: String, fetchedAt: Date = Date()) -> SolarData {
         let parts = text
             .split(separator: "|", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+        // 每个实体占两段：下标 i 的值在 2i，时间戳在 2i+1
+        func rawAt(_ i: Int) -> String {
+            let k = i * 2
+            guard k < parts.count else { return "" }
+            return parts[k]
+        }
         func num(_ i: Int) -> Double? {
-            guard i < parts.count else { return nil }
-            let raw = parts[i]
+            let raw = rawAt(i)
             guard raw != "unknown", raw != "unavailable", raw != "None", !raw.isEmpty else { return nil }
             return Double(raw)
         }
         func str(_ i: Int) -> String {
-            guard i < parts.count else { return "" }
-            let raw = parts[i]
+            let raw = rawAt(i)
             return (raw == "unknown" || raw == "unavailable") ? "" : raw
         }
         // 按物理量程过滤越界值
         func meter(_ i: Int, _ unit: String) -> Double? {
             num(i).flatMap { Sanity.check($0, unit: unit) }
         }
+        // 第 i 个实体的最后变化时刻（HA last_updated）；缺失或 raw 条目返回 nil
+        func stamp(_ i: Int) -> Date? {
+            let k = i * 2 + 1
+            guard k < parts.count, let t = Double(parts[k]), t > 0 else { return nil }
+            return Date(timeIntervalSince1970: t)
+        }
 
         let preview = text.count > 120 ? String(text.prefix(120)) + "…" : text
 
         func flag(_ i: Int) -> Bool? {
-            guard i < parts.count else { return nil }
-            let raw = parts[i].lowercased()
+            guard i * 2 < parts.count else { return nil }
+            let raw = rawAt(i).lowercased()
             if raw == "on" || raw == "true" { return true }
             if raw == "off" || raw == "false" { return false }
             return nil
@@ -473,6 +542,23 @@ struct SolarData: Equatable {
         let pv1Power = meter(0, "W")
         if let v = pv1Voltage, let p = pv1Power, v < 100, p > 50 {
             pv1Voltage = nil
+        }
+
+        // 关键功率字段：pv1(0) / grid(8) / load(4) / charge(6) / discharge(7)
+        var fastAt: [String: Date] = [:]
+        for (name, idx) in [("pv1", 0), ("grid", 8), ("load", 4), ("charge", 6), ("discharge", 7)] {
+            if let t = stamp(idx) { fastAt[name] = t }
+        }
+        // 偏斜只量「刚变化过的字段」：没变化的字段 last_updated 会停在几分钟前，
+        // 那是值稳定，不是撕裂，不能拿来拉大偏斜。
+        var fastSkew: TimeInterval? = nil
+        if let newest = fastAt.values.max() {
+            let recent = fastAt.values
+                .filter { newest.timeIntervalSince($0) <= 9 }
+                .map { $0.timeIntervalSince1970 }
+            if recent.count >= 2, let lo = recent.min(), let hi = recent.max() {
+                fastSkew = hi - lo
+            }
         }
 
         return SolarData(
@@ -499,11 +585,20 @@ struct SolarData: Equatable {
             sunState: str(20),
             forecastConditions: str(21),
             rawPreview: preview,
-            updatedAt: Date(),
+            updatedAt: fetchedAt,
             bmsCharging: flag(22),
             bmsDischarging: flag(23),
-            capacityAh: meter(24, "Ah")
+            capacityAh: meter(24, "Ah"),
+            fastAt: fastAt,
+            fastSkew: fastSkew
         )
+    }
+
+    /// 合并外部取回的降雨预报（10 分钟一次，与主轮询解耦）
+    func withForecastConditions(_ conditions: String) -> SolarData {
+        var copy = self
+        copy.forecastConditions = conditions
+        return copy
     }
 
     static let empty = SolarData(
@@ -534,9 +629,13 @@ struct DeviceDetail: Equatable {
     var sections: [DetailSection] = []
     var cells: [Double] = []
     var note: String?
+    /// 本页各字段最后一次变化的时刻（取最大 last_updated）
+    var sampledAt: Date = Date(timeIntervalSince1970: 0)
+    /// 关键功率字段的时间偏斜（详情页只展示，不做门闸）
+    var fastSkew: TimeInterval? = nil
 
     static func == (lhs: DeviceDetail, rhs: DeviceDetail) -> Bool {
-        lhs.sections == rhs.sections && lhs.cells == rhs.cells
+        lhs.sections == rhs.sections && lhs.cells == rhs.cells && lhs.sampledAt == rhs.sampledAt
     }
 }
 
@@ -557,7 +656,7 @@ struct HAClient {
     }
 
     private func postTemplate(_ ids: [String]) async throws -> String {
-        try await postRawTemplate(SolarConfig.template(ids))
+        try await postRawTemplate(SolarConfig.timedTemplate(ids))
     }
 
     /// 用任意 Jinja 模板调 /api/template。模板须是完整语句，不能再包 {{ }}。
@@ -598,42 +697,40 @@ struct HAClient {
 
     // MARK: - 启动缓存
 
-    private static let solarCacheKey = "solar.lastRaw"
+    /// v2：缓存体改为「值|时间戳」成对格式，旧串直接作废（旧格式按新规则解析会整段错位）
+    private static let solarCacheKey = "solar.lastRaw.v2"
+    private static let solarCacheAtKey = "solar.lastFetchAt"
 
-    private static func saveCache(_ text: String) {
+    private static func saveCache(_ text: String, at: Date) {
         guard !text.isEmpty else { return }
         UserDefaults.standard.set(text, forKey: solarCacheKey)
+        UserDefaults.standard.set(at, forKey: solarCacheAtKey)
     }
 
-    /// 上次成功取数的原始串：冷启动时先渲染，避免等网络期间界面空白
+    /// 上次成功取到的帧：冷启动时先渲染，避免等网络期间界面空白。
+    /// 时间戳用写入缓存的真实时刻，不能用解析时刻顶替（否则 20 分钟前的数会显示成「更新于 现在」）。
     static func cachedSolar() -> SolarData? {
         guard let text = UserDefaults.standard.string(forKey: solarCacheKey),
               !text.isEmpty else { return nil }
-        let cached = SolarData.parse(text)
+        let at = UserDefaults.standard.object(forKey: solarCacheAtKey) as? Date ?? Date(timeIntervalSince1970: 0)
+        let cached = SolarData.parse(text, fetchedAt: at)
         return cached.isEmptyReading ? nil : cached
     }
 
+    /// 只取主模板一帧。天气（10 分钟一次）不在这里内联 await，否则每 10 分钟就有一次刷新被多拖一个往返。
     func fetchSolar() async throws -> SolarData {
+        let now = Date()
         let text = try await postTemplate(SolarConfig.mainEntities)
-        var parsed = SolarData.parse(text)
+        let parsed = SolarData.parse(text, fetchedAt: now)
         if parsed.isEmptyReading {
             throw HAError.unexpectedBody(String(text.prefix(100)))
         }
-        Self.saveCache(text)
-        // 天气实体的 forecast attribute 在新版 HA 已移除，改走 get_forecasts 服务。
-        // 每 10 分钟取一次，避免 2 秒轮询反复调用服务。
-        if Date().timeIntervalSince(RainCache.lastFetch) > 600 {
-            if let conditions = try? await fetchHourlyConditions() {
-                RainCache.conditions = conditions
-                RainCache.lastFetch = Date()
-            }
-        }
-        parsed.forecastConditions = RainCache.conditions
+        Self.saveCache(text, at: now)
         return parsed
     }
 
-    /// 调 weather.get_forecasts 取未来 4 小时的天气状况，逗号分隔返回
-    private func fetchHourlyConditions() async throws -> String {
+    /// 调 weather.get_forecasts 取未来 4 小时的天气状况，逗号分隔返回（由调用方按 10 分钟节流）
+    func fetchHourlyConditions() async throws -> String {
         guard !baseURL.isEmpty, !token.isEmpty else { throw HAError.notConfigured }
         let base = HAClient.normalize(baseURL)
         guard let url = URL(string: base + "/api/services/weather/get_forecasts") else {
@@ -786,10 +883,19 @@ struct HAClient {
             .split(separator: "|", omittingEmptySubsequences: false)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
 
+        // 每实体两段：值在 2i，last_updated 在 2i+1
         func rawValue(_ entity: String) -> String {
-            guard let i = ordered.firstIndex(of: entity), i < parts.count else { return "" }
-            let v = parts[i]
+            guard let i = ordered.firstIndex(of: entity) else { return "" }
+            let k = i * 2
+            guard k < parts.count else { return "" }
+            let v = parts[k]
             return (v == "unknown" || v == "unavailable" || v == "None") ? "" : v
+        }
+        func stamp(_ entity: String) -> Date? {
+            guard let i = ordered.firstIndex(of: entity) else { return nil }
+            let k = i * 2 + 1
+            guard k < parts.count, let t = Double(parts[k]), t > 0 else { return nil }
+            return Date(timeIntervalSince1970: t)
         }
         func number(_ entity: String) -> Double? { Double(rawValue(entity)) }
         func display(_ value: Double, _ field: DeviceKind.Field) -> String {
@@ -879,14 +985,7 @@ struct HAClient {
             note = nil
         }
 
-        return DeviceDetail(sections: sections, cells: cells, note: note)
+        let newest = ordered.compactMap { stamp($0) }.max() ?? Date(timeIntervalSince1970: 0)
+        return DeviceDetail(sections: sections, cells: cells, note: note, sampledAt: newest)
     }
-}
-
-// MARK: - 降雨预报缓存
-
-/// 天气数据变化慢，无需随主轮询每 2 秒请求服务
-private enum RainCache {
-    static var conditions: String = ""
-    static var lastFetch: Date = Date(timeIntervalSince1970: 0)
 }

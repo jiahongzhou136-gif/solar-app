@@ -4,13 +4,15 @@ import SwiftUI
 
 struct DeviceDetailView: View {
     let kind: DeviceKind
-    let client: HAClient
+    @ObservedObject var store: TelemetryStore
 
     @Environment(\.dismiss) private var dismiss
-    @State private var detail: DeviceDetail?
-    @State private var errorText: String?
-    @State private var isLoading = true
     @State private var page = 0
+
+    // 数据全部来自 store（与主界面同一份检测链路，详情页不再自带定时器和独立请求）
+    private var detail: DeviceDetail? { store.detail }
+    private var errorText: String? { store.detailError }
+    private var isLoading: Bool { store.detail == nil && store.detailError == nil }
 
     var body: some View {
         ZStack {
@@ -45,7 +47,7 @@ struct DeviceDetailView: View {
                                 .lineSpacing(3)
                         }
 
-                        Text("数据来自 HA 实体 · 每 2 秒同步 · 下拉刷新")
+                        Text(detailFootnote(detail))
                             .font(.system(size: 11))
                             .foregroundStyle(Palette.sub)
                             .frame(maxWidth: .infinity)
@@ -55,12 +57,19 @@ struct DeviceDetailView: View {
                 .padding(.horizontal, Design.padH)
                 .padding(.bottom, 34)
             }
-            .refreshable { await load() }
+            .refreshable { await store.refreshDetail() }
         }
         .preferredColorScheme(.dark)
         .navigationBarBackButtonHidden(true)
-        .task { await loadLoop() }
+        .task { store.watchDetail(kind) }
+        .onDisappear { store.stopDetail() }
         .animation(Design.snappy, value: detail)
+    }
+
+    /// 页脚：写清楚这份数据的真实读取时刻，不再笼统写「每 2 秒同步」
+    private func detailFootnote(_ d: DeviceDetail) -> String {
+        let at = d.sampledAt > Date(timeIntervalSince1970: 0) ? Fmt.clock(d.sampledAt) : "--"
+        return "数据来自 HA 实体 · 最后变化于 \(at) · 与主界面同一份快照"
     }
 
     private func currentSection(_ d: DeviceDetail) -> DetailSection? {
@@ -277,31 +286,7 @@ struct DeviceDetailView: View {
         .modifier(GlassCard(radius: Design.rowRadius))
     }
 
-    // MARK: 取数
-
-    /// 与源数据同频：Modbus 6 段 × 1.2s throttle ≈ 7.2s 一轮，2 秒轮询足以捕捉变化
-    @MainActor
-    private func loadLoop() async {
-        await load()
-        while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 2 * 1_000_000_000)
-            if Task.isCancelled { break }
-            await load()
-        }
-    }
-
-    @MainActor
-    private func load() async {
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let fresh = try await client.fetchDetail(kind)
-            detail = fresh
-            errorText = nil
-        } catch {
-            errorText = HAError.describe(error)
-        }
-    }
+    // 取数：由 TelemetryStore 统一负责（watchDetail 登记设备，stopDetail 释放）
 }
 
 // MARK: - 条件修饰器

@@ -112,35 +112,32 @@ struct SolarTimeline: TimelineProvider {
     }
 
     private func fetchViaStates() async -> WidgetData {
-        let base = SharedConfig.url
-        let ids = [
-            "pv": "sensor.guang_fu_ben_di_wang_guan_pv1_power",
-            "load": "sensor.guang_fu_ben_di_wang_guan_load_power",
-            "soc": "sensor.guang_fu_ben_di_wang_guan_bms_soc",
-            "daily": "sensor.guang_fu_ben_di_wang_guan_daily_pv_energy",
-            "charge": "sensor.guang_fu_ben_di_wang_guan_battery_charge_power",
-            "discharge": "sensor.guang_fu_ben_di_wang_guan_battery_discharge_power",
-            "dailyCharge": "sensor.guang_fu_ben_di_wang_guan_daily_battery_charge_energy",
-            "grid": "sensor.guang_fu_ben_di_wang_guan_grid_power_raw",
-        ]
-        var d = WidgetData.empty
-        for (key, id) in ids {
-            guard let url = URL(string: "\(base)/api/states/\(id)") else { continue }
-            guard let raw = try? await WidgetHTTP.get(url, token: SharedConfig.token) else { continue }
-            guard let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
-                  let state = obj["state"] as? String, let v = Double(state) else { continue }
-            switch key {
-            case "pv": d.pv = abs(v) <= 30000 ? v : nil
-            case "load": d.load = abs(v) <= 30000 ? v : nil
-            case "soc": d.soc = (0...100).contains(v) ? v : nil
-            case "daily": d.daily = (0...1_000_000).contains(v) ? v : nil
-            case "charge": d.charge = abs(v) <= 30000 ? v : nil
-            case "discharge": d.discharge = abs(v) <= 30000 ? v : nil
-            case "dailyCharge": d.dailyCharge = (0...1_000_000).contains(v) ? v : nil
-            case "grid": d.grid = abs(v) <= 30000 ? v : nil
-            default: break
+        // 一次 GET /api/states 取回整份状态机（同一瞬间），不再连发 8 个单实体请求。
+        // 之前 8 次请求落在 8 个不同时刻，8 个格子互相来自不同采集周期，读数前后对不上。
+        guard let url = URL(string: "\(SharedConfig.url)/api/states") else { return .empty }
+        guard let raw = try? await WidgetHTTP.get(url, token: SharedConfig.token),
+              let list = try? JSONSerialization.jsonObject(with: raw) as? [[String: Any]] else { return .empty }
+
+        var states: [String: String] = [:]
+        states.reserveCapacity(list.count)
+        for item in list {
+            if let id = item["entity_id"] as? String, let value = item["state"] as? String {
+                states[id] = value
             }
         }
+        let p = "sensor.guang_fu_ben_di_wang_guan_"
+        func value(_ key: String) -> Double? { states[p + key].flatMap(Double.init) }
+
+        var d = WidgetData.empty
+        if let v = value("pv1_power"), abs(v) <= 30000 { d.pv = v }          // 与 App 同口径：PV1
+        if let v = value("load_power"), abs(v) <= 30000 { d.load = v }
+        if let v = value("bms_soc"), (0...100).contains(v) { d.soc = v }
+        if let v = value("daily_pv_energy"), (0...1_000_000).contains(v) { d.daily = v }
+        if let v = value("battery_charge_power"), abs(v) <= 30000 { d.charge = v }
+        if let v = value("battery_discharge_power"), abs(v) <= 30000 { d.discharge = v }
+        if let v = value("daily_battery_charge_energy"), (0...1_000_000).contains(v) { d.dailyCharge = v }
+        if let v = value("grid_power_raw"), abs(v) <= 30000 { d.grid = v }
+        d.updated = Date()
         return d
     }
 }

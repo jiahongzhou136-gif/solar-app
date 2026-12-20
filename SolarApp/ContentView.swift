@@ -118,14 +118,13 @@ struct ContentView: View {
     @AppStorage("haURL") private var haURL: String = ""
     @AppStorage("haToken") private var haToken: String = ""
 
-    @State private var data: SolarData = .empty
-    @State private var errorText: String?
-    @State private var isLoading = false
+    /// 全 App 唯一取数者：主界面、详情页都读它，不存在第二份快照
+    @StateObject private var store = TelemetryStore()
+
     @State private var showSettings = false
     @State private var showTrend = false
     @State private var appeared = false
     @State private var selected: DeviceKind?
-    @State private var consecutiveFailures = 0
     @State private var weatherCardFrames: [CGRect] = []
     @Namespace private var zoomNS
 
@@ -134,6 +133,10 @@ struct ContentView: View {
         !haToken.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    /// 主快照投影（数值只来自 store.snapshot，View 不再持有数据）
+    private var data: SolarData { store.snapshot }
+
+    /// 仅用于电池卡里的写操作（开关 / 容量校准）；读数一律走 store，不用这个 client
     private var client: HAClient { HAClient(baseURL: haURL, token: haToken) }
 
     var body: some View {
@@ -170,7 +173,10 @@ struct ContentView: View {
                     .padding(.horizontal, Design.padH)
                     .padding(.bottom, 20)
                 }
-                .refreshable { await refresh(haptic: true) }
+                .refreshable {
+                    await store.refreshNow()
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+                }
 
                 if !configured {
                     configHint
@@ -183,12 +189,13 @@ struct ContentView: View {
             .onPreferenceChange(WeatherCardFrames.self) { weatherCardFrames = $0 }
             .navigationBarHidden(true)
             .navigationDestination(item: $selected) { kind in
-                DeviceDetailView(kind: kind, client: client)
+                DeviceDetailView(kind: kind, store: store)
                     .navigationTransition(.zoom(sourceID: kind.id, in: zoomNS))
             }
             .sheet(isPresented: $showSettings) {
                 SettingsView(haURL: $haURL, haToken: $haToken) {
-                    Task { await refresh() }
+                    store.configure(url: haURL, token: haToken)
+                    Task { await store.refreshNow() }
                 }
                 .presentationCornerRadius(Design.containerRadius)
                 .presentationDragIndicator(.visible)
@@ -202,16 +209,19 @@ struct ContentView: View {
         }
         .preferredColorScheme(.dark)
         .task {
-            // 先用上次成功的数据渲染，网络回来后再覆盖：避免冷启动十几秒空白
-            if data.isEmptyReading, let cached = HAClient.cachedSolar() {
-                data = cached
-            }
             withAnimation(Design.springy) { appeared = true }
             SharedConfig.save(url: haURL, token: haToken)
-            await refreshLoop()
+            store.configure(url: haURL, token: haToken)
+            store.start()
         }
-        .onChange(of: haURL) { SharedConfig.save(url: haURL, token: haToken) }
-        .onChange(of: haToken) { SharedConfig.save(url: haURL, token: haToken) }
+        .onChange(of: haURL) {
+            SharedConfig.save(url: haURL, token: haToken)
+            store.configure(url: haURL, token: haToken)
+        }
+        .onChange(of: haToken) {
+            SharedConfig.save(url: haURL, token: haToken)
+            store.configure(url: haURL, token: haToken)
+        }
     }
 
     // MARK: 头部
@@ -224,7 +234,8 @@ struct ContentView: View {
                     .foregroundStyle(Palette.text)
                 Text(statusLine)
                     .font(Design.caption)
-                    .foregroundStyle(errorText == nil ? Palette.dim : Palette.danger)
+                    .foregroundStyle(store.errorText != nil ? Palette.danger
+                                     : (store.holdReason != nil ? Palette.accent : Palette.dim))
                     .lineLimit(2)
                     .minimumScaleFactor(0.75)
             }
@@ -244,9 +255,15 @@ struct ContentView: View {
     }
 
     private var statusLine: String {
-        if let e = errorText { return e }
+        if !configured { return "未配置 HA 地址与令牌" }
+        if let e = store.errorText { return e }
         if data.isEmptyReading {
-            return isLoading ? "正在读取…" : "暂无数据，下拉刷新"
+            if let h = store.holdReason { return "等待首个完整帧…（\(h)）" }
+            return store.didEverLoad ? "暂无数据，下拉刷新" : "正在读取…"
+        }
+        // 被门闸拦下时保留上一帧，明确告诉用户这是「上次」的数，不是实时
+        if let h = store.holdReason {
+            return "同步中… \(h) · 上次 \(Fmt.clock(data.updatedAt))"
         }
         return "更新于 \(Fmt.clock(data.updatedAt))"
     }
@@ -302,21 +319,18 @@ struct ContentView: View {
     private func summary(for kind: DeviceKind) -> (String, String) {
         switch kind {
         case .pv1:
-            return (Fmt.watt(data.pvTotal ?? data.pv1), "总输出")
+            // 只认 PV1：pv_total_power 实测恒比 PV1 高约 292W 且不流过任何支路，展示它会让四张卡对不上账
+            return (Fmt.watt(data.pv1), "PV1 实时输出")
         case .inverter:
-            let temp = data.inverterTemp.map { String(format: "实时 · %.1f °C", $0) } ?? "实时"
-            // 与面板 _inverterPowerKey() 一致：现场无 inverter_output_power 时退回 load_power
-            return (Fmt.watt(data.load ?? data.pvTotal ?? data.pv1), temp)
+            // 现场没有交流输出寄存器：这一格不再借 load_power 顶替（会与「住宅负载」永久同值），改显示机温
+            return (Fmt.temp(data.inverterTemp), "逆变器机温 · 无输出寄存器")
         case .battery:
-            // 与 HA _derivedState 同口径：只看互斥的正值通道
-            let charging = (data.charge ?? 0) > 0 && (data.discharge ?? 0) <= 0
-            let discharging = (data.discharge ?? 0) > 0 && (data.charge ?? 0) <= 0
-            if charging { return ("充电 \(Fmt.watt(data.charge))", "能量流入") }
-            if discharging { return ("放电 \(Fmt.watt(data.discharge))", "能量流出") }
+            if data.isCharging { return ("充电 \(Fmt.watt(data.charge))", "能量流入") }
+            if data.isDischarging { return ("放电 \(Fmt.watt(data.discharge))", "能量流出") }
             return ("待机 0 W", "待机")
         case .grid:
             let g = data.grid ?? 0
-            let direction = abs(g) < 50 ? "正常" : (g > 0 ? "取电" : "馈电")
+            let direction = abs(g) < SolarData.gridDeadband ? "正常" : (g > 0 ? "取电" : "馈电")
             return (Fmt.watt(data.grid), "\(direction) · 市电\(g > 0 ? "流入" : (g < 0 ? "流出" : "待机"))")
         case .load:
             return (Fmt.watt(data.load), "当前用电")
@@ -354,7 +368,7 @@ struct ContentView: View {
 
                 Spacer(minLength: 0)
 
-                BatteryGlyph(soc: data.soc, charging: (data.charge ?? 0) > 0 && (data.discharge ?? 0) <= 0)
+                BatteryGlyph(soc: data.soc, charging: data.isCharging)
                     .frame(width: 66, height: 100)
                     .padding(.trailing, 4)
             }
@@ -394,18 +408,14 @@ struct ContentView: View {
     }
 
     private var batteryHeadline: String {
-        let charging = (data.charge ?? 0) > 0 && (data.discharge ?? 0) <= 0
-        let discharging = (data.discharge ?? 0) > 0 && (data.charge ?? 0) <= 0
-        if charging { return "充电 \(Fmt.watt(data.charge))" }
-        if discharging { return "放电 \(Fmt.watt(data.discharge))" }
+        if data.isCharging { return "充电 \(Fmt.watt(data.charge))" }
+        if data.isDischarging { return "放电 \(Fmt.watt(data.discharge))" }
         return "待机 0 W"
     }
 
     private var batterySubline: String {
-        let charging = (data.charge ?? 0) > 0 && (data.discharge ?? 0) <= 0
-        let discharging = (data.discharge ?? 0) > 0 && (data.charge ?? 0) <= 0
-        if charging { return "能量流入" }
-        if discharging { return "能量流出" }
+        if data.isCharging { return "能量流入" }
+        if data.isDischarging { return "能量流出" }
         return "待机"
     }
 
@@ -476,59 +486,7 @@ struct ContentView: View {
         .padding(.horizontal, 34)
     }
 
-    // MARK: 取数
-
-    /// Modbus 6 段 × 1.2s throttle ≈ 7.2s 一轮，2 秒轮询足以跟上变化
-    @MainActor
-    private func refreshLoop() async {
-        await refresh()
-        while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 2 * 1_000_000_000)
-            if Task.isCancelled { break }
-            // 详情页打开时主界面被覆盖，暂停轮询避免两路请求叠加
-            if selected == nil {
-                await refresh()
-            }
-        }
-    }
-
-    @MainActor
-    private func refresh(haptic: Bool = false) async {
-        guard configured else {
-            errorText = nil
-            return
-        }
-        isLoading = true
-        defer { isLoading = false }
-        do {
-            let fresh = try await client.fetchSolar()
-            // 不再用 withAnimation 包住整棵树：数值自身已有 .contentTransition(.numericText())，
-            // 整树动画会在每 2 秒刷新时重算所有玻璃图层，是滑屏掉帧的主因。
-            data = fresh
-            errorText = nil
-            consecutiveFailures = 0
-            if haptic {
-                UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-            }
-        } catch {
-            // 冷启动常见：无线未唤醒导致第一次连接超时。立刻重试一次，不等下一个 2 秒轮询。
-            if let retry = try? await client.fetchSolar() {
-                data = retry
-                errorText = nil
-                consecutiveFailures = 0
-                if haptic {
-                    UIImpactFeedbackGenerator(style: .soft).impactOccurred()
-                }
-                return
-            }
-            consecutiveFailures += 1
-            errorText = HAError.describe(error)
-            // 连续失败后清空旧读数，避免长期停在固定数字误导
-            if consecutiveFailures >= 3, !data.isEmptyReading {
-                data = .empty
-            }
-        }
-    }
+    // 取数全部在 TelemetryStore：这里不再有轮询、重试、门闸，本视图只做投影。
 }
 
 // MARK: - 玻璃修饰器
@@ -1125,7 +1083,7 @@ struct LuminaHero: View {
 
                 // 浮标（雷凌原版字号：标签 9 / 数值 12）
                 buoy("电网", gridText, 0.233, 0.080, w: w, h: h)
-                buoy("光伏板", Fmt.watt(data.pvTotal ?? data.pv1), 0.807, 0.061, w: w, h: h)
+                buoy("光伏板", Fmt.watt(data.pv1), 0.807, 0.061, w: w, h: h)
                 loadBubble(Fmt.watt(data.load), 0.688, 0.378, w: w, h: h)
                 buoy("发电机", "0 W", 0.488, 0.934, w: w, h: h)
                 buoy("电池", batteryText, 0.873, 0.874, w: w, h: h)
@@ -1141,26 +1099,24 @@ struct LuminaHero: View {
     // 电网：正数取电，零显示 0 W
     private var gridText: String {
         guard let g = data.grid else { return "--" }
-        if abs(g) < 50 { return "0 W" }
+        if abs(g) < SolarData.gridDeadband { return "0 W" }
         return Fmt.watt(data.grid)
     }
     // 电池：充电正 / 放电负
     private var batteryText: String {
-        let charging = (data.charge ?? 0) > 0 && (data.discharge ?? 0) <= 0
-        let discharging = (data.discharge ?? 0) > 0 && (data.charge ?? 0) <= 0
-        if charging, let c = data.charge { return "+\(Fmt.watt(c))" }
-        if discharging, let d = data.discharge { return "-\(Fmt.watt(d))" }
+        if data.isCharging, let c = data.charge { return "+\(Fmt.watt(c))" }
+        if data.isDischarging, let d = data.discharge { return "-\(Fmt.watt(d))" }
         return "0 W"
     }
 
     private var loadOn: Bool { (data.load ?? 0) > 20 }
-    private var gridOn: Bool { abs(data.grid ?? 0) > 20 }
-    private var gridExporting: Bool { (data.grid ?? 0) < -20 }
+    private var gridOn: Bool { abs(data.grid ?? 0) > SolarData.gridDeadband }
+    private var gridExporting: Bool { (data.grid ?? 0) < -SolarData.gridDeadband }
     private var battOn: Bool {
         (data.charge ?? 0) > 20 || (data.discharge ?? 0) > 20
     }
     private var batteryDischarging: Bool {
-        (data.discharge ?? 0) > 20 && (data.charge ?? 0) <= 0
+        (data.discharge ?? 0) > 20 && data.isDischarging
     }
 
     /// 普通浮标：无底色纯文字（白字，雷凌原版字号 9/12）
