@@ -135,7 +135,7 @@ struct SolarTimeline: TimelineProvider {
         var d = WidgetData.empty
         if let v = num(["v1", "pv1"]), abs(v) <= 30000 { d.pv = v }                    // 与 App 同口径：PV1
         if let v = num(["l", "load"]), abs(v) <= 30000 { d.load = v }
-        if let v = num("soc"), (0...100).contains(v) { d.soc = v }
+        if let v = num(["soc"]), (0...100).contains(v) { d.soc = v }
         if let v = num(["dp", "daily_pv"]), (0...1_000_000).contains(v) { d.daily = v }
         if let v = num(["c", "chg"]), abs(v) <= 30000 { d.charge = v }
         if let v = num(["d", "dis"]), abs(v) <= 30000 { d.discharge = v }
