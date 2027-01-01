@@ -6,8 +6,9 @@ import SwiftUI
 //  - 背景：四段天空渐变 + 地平线大气光 + 星空/银河/流星/月牙/太阳光束 + 体积云贴图（多层视差）
 //          + 三层景深雨/雪 + 漂移雾带 + 顶部/底部压暗 + 雷暴云内闪电
 //  - 前景：卡片顶边雨滴截断/双层涟漪/水花、玻璃卡面水珠下滑（含停顿抖动）+ 雾滴、积雪随时间增厚、雷暴点亮卡片
-//  - 云图由 weather_sim/gen_clouds_final.py 程序化烘焙（fBm 密度 + 右上角光照法线着色），1536×768：
-//    CloudDay1/2、CloudNight1、CloudStorm1/2、CloudWisp1，Canvas 里按层 drawImage + 视差漂移。
+//  - 云图由 weather_sim/gen_clouds_v4.py 程序化烘焙（堆叠球体积积云 + 双尺度高度场法线着色 + 银边），1536×768：
+//    CloudDay1/2/3、CloudFar1/2、CloudNight1、CloudStorm1/2、CloudWisp1，按近中远三层视差漂移。
+//  - 多云白天另有前景层：云影缓慢扫过整屏 + 玻璃卡反光带漂移。
 
 /// 卡片帧共享容器：把帧变化从 ContentView 的 state 里剥离出来。
 final class WeatherFrameStore: ObservableObject {
@@ -71,7 +72,7 @@ struct WeatherOverlay: View {
     @State private var snowStart = Date()
 
     private var interactive: Bool {
-        kind == .rain || kind == .thunderstorm || kind == .snow
+        kind == .rain || kind == .thunderstorm || kind == .snow || (kind == .cloudy && !isNight)
     }
 
     var body: some View {
@@ -146,7 +147,7 @@ enum WeatherSceneRenderer {
             Path(CGRect(origin: .zero, size: size)),
             with: .radialGradient(
                 Gradient(colors: [
-                    Color.white.opacity(kind == .sunny && !isNight ? 0.16 : 0.05),
+                    Color.white.opacity(!isNight && kind == .sunny ? 0.16 : (!isNight && kind == .cloudy ? 0.22 : 0.05)),
                     Color.white.opacity(0)
                 ]),
                 center: CGPoint(x: w * 0.5, y: h * 0.62),
@@ -160,8 +161,8 @@ enum WeatherSceneRenderer {
             drawMoon(ctx: ctx, size: size, kind: kind)
         } else if kind == .sunny || kind == .cloudy {
             drawSun(ctx: ctx, size: size, t: t,
-                    dim: kind == .cloudy ? 0.5 : 1.0,
-                    rays: kind == .sunny)
+                    dim: kind == .cloudy ? 0.62 : 1.0,
+                    rays: kind == .cloudy ? 0.55 : 1.0)
         }
 
         drawClouds(ctx: ctx, size: size, kind: kind, isNight: isNight, t: t)
@@ -183,7 +184,7 @@ enum WeatherSceneRenderer {
         ctx.fill(
             Path(CGRect(x: 0, y: 0, width: w, height: h * 0.16)),
             with: .linearGradient(
-                Gradient(colors: [isNight ? Color.black.opacity(0.26) : Color(hex: 0x061426).opacity(0.18),
+                Gradient(colors: [isNight ? Color.black.opacity(0.26) : Color(hex: 0x061426).opacity((kind == .cloudy || kind == .snow) ? 0.26 : 0.18),
                                   Color.black.opacity(0)]),
                 startPoint: .zero,
                 endPoint: CGPoint(x: 0, y: h * 0.16)
@@ -192,13 +193,14 @@ enum WeatherSceneRenderer {
 
         // 底部压暗：保证下方玻璃卡上的文字可读
         let bottom = isNight ? Color(hex: 0x01060E) : Color(hex: 0x02101F)
+        let dayClear = !isNight && (kind == .cloudy || kind == .sunny)
         ctx.fill(
             Path(CGRect(x: 0, y: h * 0.38, width: w, height: h * 0.62)),
             with: .linearGradient(
                 Gradient(stops: [
                     .init(color: bottom.opacity(0), location: 0.0),
-                    .init(color: bottom.opacity(0.38), location: 0.55),
-                    .init(color: bottom.opacity(0.84), location: 1.0)
+                    .init(color: bottom.opacity(dayClear ? 0.22 : 0.38), location: 0.55),
+                    .init(color: bottom.opacity(dayClear ? 0.62 : 0.84), location: 1.0)
                 ]),
                 startPoint: CGPoint(x: 0, y: h * 0.38),
                 endPoint: CGPoint(x: 0, y: h)
@@ -214,7 +216,7 @@ enum WeatherSceneRenderer {
         if !isNight {
             switch kind {
             case .sunny:        return [0x0F5BC0, 0x2F86DD, 0x7FC2F2, 0xD8EFFB]
-            case .cloudy:       return [0x3E5871, 0x67839C, 0x9DB2C3, 0xCBD7E0]
+            case .cloudy:       return [0x1E66B4, 0x4A93D6, 0x97C6EA, 0xE6F2FA]
             case .rain:         return [0x0D1824, 0x1E3042, 0x374C5E, 0x566B7C]
             case .snow:         return [0x546B85, 0x7C93AA, 0xADBECD, 0xDDE6ED]
             case .thunderstorm: return [0x040A12, 0x0D1824, 0x1F2E3D, 0x3C4B5C]
@@ -222,7 +224,7 @@ enum WeatherSceneRenderer {
         }
         switch kind {
         case .sunny:        return [0x020611, 0x061228, 0x0E2442, 0x1A3858]
-        case .cloudy:       return [0x060C17, 0x101C2B, 0x1C2C3D, 0x2A3B4C]
+        case .cloudy:       return [0x050B18, 0x0C1A2E, 0x162A44, 0x24395A]
         case .rain:         return [0x04080F, 0x0C1621, 0x182635, 0x28394A]
         case .snow:         return [0x0C1522, 0x1D2C3C, 0x324354, 0x46586A]
         case .thunderstorm: return [0x02050A, 0x080F18, 0x131E2A, 0x22303F]
@@ -301,7 +303,7 @@ enum WeatherSceneRenderer {
         }
     }
 
-    private static func drawSun(ctx: GraphicsContext, size: CGSize, t: TimeInterval, dim: Double, rays: Bool) {
+    private static func drawSun(ctx: GraphicsContext, size: CGSize, t: TimeInterval, dim: Double, rays: Double) {
         let c = CGPoint(x: size.width * 0.78, y: size.height * 0.15)
         let halo = min(size.width, size.height) * 0.52
         ctx.fill(
@@ -318,7 +320,7 @@ enum WeatherSceneRenderer {
         )
 
         // 太阳光束：缓慢旋转的扇形
-        if rays {
+        if rays > 0.01 {
             var fan = Path()
             for i in 0..<7 {
                 let ang = Double(i) * .pi * 2 / 7 + 0.25 + t * 0.012
@@ -335,8 +337,8 @@ enum WeatherSceneRenderer {
                 fan,
                 with: .radialGradient(
                     Gradient(stops: [
-                        .init(color: Color(hex: 0xFFF7DC).opacity(0.16), location: 0),
-                        .init(color: Color(hex: 0xFFF7DC).opacity(0.05), location: 0.5),
+                        .init(color: Color(hex: 0xFFF7DC).opacity(0.16 * rays), location: 0),
+                        .init(color: Color(hex: 0xFFF7DC).opacity(0.05 * rays), location: 0.5),
                         .init(color: Color(hex: 0xFFF7DC).opacity(0), location: 1)
                     ]),
                     center: c, startRadius: 24, endRadius: size.width * 0.82
@@ -432,14 +434,37 @@ enum WeatherSceneRenderer {
                                    width: width, height: height))
     }
 
+    /// 一层云：近/中/远不同速度、宽度带、透明度，名称数组循环取
+    private static func cloudLayer(ctx: GraphicsContext, size: CGSize, names: [String],
+                                   count: Int, wMin: Double, wMax: Double,
+                                   yMin: Double, yMax: Double, speed: Double,
+                                   alpha: Double, seedBase: Int, t: TimeInterval) {
+        let w = size.width
+        let h = size.height
+        for i in 0..<count {
+            let seed = seedBase + i * 97
+            let pick = Int(rnd(seed + 7) * Double(names.count)) % names.count
+            let name = names[pick]
+            let width = w * CGFloat(wMin + rnd(seed) * (wMax - wMin))
+            let travel = w + width * 1.18
+            let spd = speed * (0.78 + 0.44 * rnd(seed + 2))
+            let raw = (rnd(seed + 3) * Double(travel) + t * spd)
+                .truncatingRemainder(dividingBy: Double(travel))
+            let cx = CGFloat(raw) - width * 0.59
+            let cy = h * CGFloat(yMin + rnd(seed + 4) * (yMax - yMin))
+            let a = alpha * (0.88 + 0.12 * rnd(seed + 5))
+            drawSprite(ctx, name, cx: cx, cy: cy, width: width, alpha: a)
+        }
+    }
+
     private static func drawClouds(ctx: GraphicsContext, size: CGSize, kind: WeatherKind,
                                    isNight: Bool, t: TimeInterval) {
         let w = size.width
         let h = size.height
 
-        // 高空卷云
+        // 高空卷云：晴/多云/雪
         if kind == .sunny || kind == .cloudy || kind == .snow {
-            let wispA: Double = isNight ? 0.30 : (kind == .sunny ? 0.50 : 0.32)
+            let wispA: Double = isNight ? 0.22 : (kind == .sunny ? 0.46 : 0.34)
             for i in 0..<4 {
                 let seed = 300 + i * 37
                 let width = w * CGFloat(0.85 + 0.45 * rnd(seed))
@@ -447,55 +472,72 @@ enum WeatherSceneRenderer {
                 let raw = (rnd(seed + 1) * Double(travel) + t * (2.0 + rnd(seed + 2) * 2.6))
                     .truncatingRemainder(dividingBy: Double(travel))
                 let cx = CGFloat(raw) - width * 0.55
-                let cy = h * CGFloat(0.035 + 0.12 * rnd(seed + 3))
+                let cy = h * CGFloat(0.035 + 0.11 * rnd(seed + 3))
                 let a = wispA * (0.75 + 0.35 * rnd(seed + 4))
                 drawSprite(ctx, "CloudWisp1", cx: cx, cy: cy, width: width, alpha: a)
             }
         }
 
-        var set: [String]
-        var count: Int
-        var wMin: Double, wMax: Double, yMin: Double, yMax: Double, speed: Double, alpha: Double
         switch kind {
         case .sunny:
-            set = isNight ? ["CloudNight1"] : ["CloudDay1", "CloudDay2"]
-            count = isNight ? 3 : 4
-            wMin = 0.58; wMax = 0.98; yMin = 0.17; yMax = 0.38; speed = 3.2
-            alpha = isNight ? 0.5 : 0.96
+            if isNight {
+                cloudLayer(ctx: ctx, size: size, names: ["CloudNight1"], count: 3,
+                           wMin: 0.52, wMax: 0.86, yMin: 0.14, yMax: 0.32,
+                           speed: 3.0, alpha: 0.5, seedBase: 1700, t: t)
+            } else {
+                cloudLayer(ctx: ctx, size: size, names: ["CloudDay1", "CloudDay2"], count: 4,
+                           wMin: 0.50, wMax: 0.86, yMin: 0.13, yMax: 0.30,
+                           speed: 3.4, alpha: 0.96, seedBase: 1700, t: t)
+            }
         case .cloudy:
-            set = isNight ? ["CloudNight1"] : ["CloudNight1", "CloudDay1", "CloudDay2"]
-            count = 8; wMin = 0.78; wMax = 1.30; yMin = 0.10; yMax = 0.39; speed = 5.0
-            alpha = isNight ? 0.72 : 0.92
-        case .rain:
-            set = ["CloudStorm1", "CloudStorm2"]
-            count = 8; wMin = 0.92; wMax = 1.45; yMin = 0.02; yMax = 0.28; speed = 7.0
-            alpha = isNight ? 0.86 : 0.94
+            if isNight {
+                cloudLayer(ctx: ctx, size: size, names: ["CloudFar1"], count: 5,
+                           wMin: 0.36, wMax: 0.60, yMin: 0.30, yMax: 0.36,
+                           speed: 1.8, alpha: 0.42, seedBase: 4100, t: t)
+                cloudLayer(ctx: ctx, size: size, names: ["CloudNight1"], count: 6,
+                           wMin: 0.66, wMax: 1.05, yMin: 0.12, yMax: 0.30,
+                           speed: 3.8, alpha: 0.72, seedBase: 1700, t: t)
+                cloudLayer(ctx: ctx, size: size, names: ["CloudNight1"], count: 2,
+                           wMin: 1.15, wMax: 1.50, yMin: -0.02, yMax: 0.08,
+                           speed: 6.4, alpha: 0.80, seedBase: 2300, t: t)
+            } else {
+                // 远景云堤：贴地平线、小而慢，带大气透视
+                cloudLayer(ctx: ctx, size: size, names: ["CloudFar1", "CloudFar2"], count: 7,
+                           wMin: 0.34, wMax: 0.58, yMin: 0.285, yMax: 0.355,
+                           speed: 1.7, alpha: 0.78, seedBase: 4100, t: t)
+                // 中景积云：主角
+                cloudLayer(ctx: ctx, size: size, names: ["CloudDay1", "CloudDay2", "CloudDay3"], count: 6,
+                           wMin: 0.62, wMax: 0.98, yMin: 0.125, yMax: 0.31,
+                           speed: 3.6, alpha: 0.97, seedBase: 1700, t: t)
+                // 近景大云：偶尔压过头顶，速度快制造纵深
+                cloudLayer(ctx: ctx, size: size, names: ["CloudDay3", "CloudDay1"], count: 2,
+                           wMin: 1.18, wMax: 1.55, yMin: -0.02, yMax: 0.08,
+                           speed: 6.8, alpha: 0.985, seedBase: 2300, t: t)
+            }
         case .snow:
-            set = isNight ? ["CloudNight1"] : ["CloudDay1", "CloudDay2", "CloudNight1"]
-            count = 7; wMin = 0.72; wMax = 1.20; yMin = 0.11; yMax = 0.37; speed = 4.6
-            alpha = isNight ? 0.72 : 0.90
+            if isNight {
+                cloudLayer(ctx: ctx, size: size, names: ["CloudNight1"], count: 6,
+                           wMin: 0.70, wMax: 1.15, yMin: 0.10, yMax: 0.32,
+                           speed: 3.6, alpha: 0.74, seedBase: 1700, t: t)
+            } else {
+                cloudLayer(ctx: ctx, size: size, names: ["CloudFar1", "CloudFar2"], count: 4,
+                           wMin: 0.40, wMax: 0.66, yMin: 0.28, yMax: 0.35,
+                           speed: 1.6, alpha: 0.55, seedBase: 4100, t: t)
+                cloudLayer(ctx: ctx, size: size, names: ["CloudDay1", "CloudDay2", "CloudDay3"], count: 6,
+                           wMin: 0.68, wMax: 1.10, yMin: 0.10, yMax: 0.30,
+                           speed: 3.4, alpha: 0.92, seedBase: 1700, t: t)
+            }
+        case .rain:
+            cloudLayer(ctx: ctx, size: size, names: ["CloudStorm1", "CloudStorm2"], count: 8,
+                       wMin: 0.92, wMax: 1.45, yMin: 0.02, yMax: 0.26,
+                       speed: 6.5, alpha: isNight ? 0.86 : 0.94, seedBase: 1700, t: t)
         case .thunderstorm:
-            set = ["CloudStorm1", "CloudStorm2"]
-            count = 10; wMin = 1.0; wMax = 1.55; yMin = 0.0; yMax = 0.27; speed = 8.5
-            alpha = isNight ? 0.9 : 0.96
+            cloudLayer(ctx: ctx, size: size, names: ["CloudStorm1", "CloudStorm2"], count: 10,
+                       wMin: 1.05, wMax: 1.60, yMin: -0.02, yMax: 0.24,
+                       speed: 8.0, alpha: isNight ? 0.90 : 0.96, seedBase: 1700, t: t)
         }
 
-        for i in 0..<count {
-            let seed = i * 89 + 17
-            let pick = Int(rnd(seed + 7) * Double(set.count)) % set.count
-            let name = set[pick]
-            let width = w * CGFloat(wMin + rnd(seed) * (wMax - wMin))
-            let travel = w + width * 1.12
-            let spd = speed * (0.60 + rnd(seed + 2) * 0.85)
-            let raw = (rnd(seed + 3) * Double(travel) + t * spd)
-                .truncatingRemainder(dividingBy: Double(travel))
-            let cx = CGFloat(raw) - width * 0.56
-            let cy = h * CGFloat(yMin + rnd(seed + 4) * (yMax - yMin))
-            let a = alpha * (0.86 + 0.14 * rnd(seed + 5))
-            drawSprite(ctx, name, cx: cx, cy: cy, width: width, alpha: a)
-        }
-
-        // 雨/雷暴低空碎云：小而快，制造纵深
+        // 雨/雷暴低空快速碎云（纵深）
         if kind == .rain || kind == .thunderstorm {
             let scud = kind == .thunderstorm ? 6 : 4
             for i in 0..<scud {
@@ -590,11 +632,11 @@ enum WeatherSceneRenderer {
 
     private static func drawFog(ctx: GraphicsContext, size: CGSize, kind: WeatherKind,
                                 isNight: Bool, t: TimeInterval) {
-        guard kind == .rain || kind == .snow || kind == .thunderstorm || kind == .cloudy else { return }
+        guard kind == .rain || kind == .snow || kind == .thunderstorm else { return }
         let w = size.width
         let h = size.height
         let col = Color(hex: isNight ? 0x8FA6BD : 0xDCE8F2)
-        let baseA: Double = kind == .snow ? 0.10 : (kind == .cloudy ? 0.05 : 0.07)
+        let baseA: Double = kind == .snow ? 0.10 : 0.07
         for i in 0..<3 {
             let s1 = rnd(i * 37 + 61)
             let s2 = rnd(i * 59 + 17)
@@ -707,6 +749,60 @@ enum WeatherSceneRenderer {
 
     // MARK: 前景（雨雪与卡片交互）
 
+    /// 多云白天前景：云影缓慢扫过（整屏压暗）+ 每张玻璃卡上的斜向反光带漂移
+    private static func drawCloudySweep(ctx: GraphicsContext, frames: [CGRect], size: CGSize, t: TimeInterval) {
+        let w = size.width
+        let h = size.height
+        // 1) 云影：四个大椭圆软斑，水平漂移，纵向压扁
+        for i in 0..<4 {
+            let seed = 8200 + i * 53
+            let width = Double(w) * (0.55 + 0.50 * rnd(seed))
+            let travel = Double(w) + width * 2.2
+            var raw = rnd(seed + 1) * travel + t * (7.0 + 5.0 * rnd(seed + 2))
+            raw = raw.truncatingRemainder(dividingBy: travel)
+            let cx = CGFloat(raw) - CGFloat(width) * 1.1 - w * 0.1
+            let cy = h * CGFloat(0.20 + 0.55 * rnd(seed + 3))
+            let rx = CGFloat(width)
+            let ry = rx * 0.58
+            ctx.drawLayer { layer in
+                layer.translateBy(x: cx, y: cy)
+                layer.scaleBy(x: 1, y: ry / rx)
+                layer.fill(
+                    Path(ellipseIn: CGRect(x: -rx, y: -rx, width: rx * 2, height: rx * 2)),
+                    with: .radialGradient(
+                        Gradient(stops: [
+                            .init(color: Color(hex: 0x0B2438).opacity(0.14), location: 0),
+                            .init(color: Color(hex: 0x0B2438).opacity(0.07), location: 0.55),
+                            .init(color: Color(hex: 0x0B2438).opacity(0), location: 1)
+                        ]),
+                        center: .zero, startRadius: 0, endRadius: rx
+                    )
+                )
+            }
+        }
+        // 2) 玻璃反光带：斜向亮带在卡面缓慢左右扫
+        for (idx, card) in frames.enumerated() where card.width > 60 && card.height > 40 {
+            let band = 0.35 + 0.30 * (0.5 + 0.5 * sin(t * 0.22 + Double(idx) * 1.7))
+            let gx = card.minX - card.width * 0.2 + CGFloat(band) * card.width * 1.3
+            let clip = Path(roundedRect: card, cornerRadius: 22)
+            ctx.drawLayer { layer in
+                layer.clip(to: clip)
+                layer.fill(
+                    Path(CGRect(x: gx - 40, y: card.minY, width: 80, height: card.height)),
+                    with: .linearGradient(
+                        Gradient(stops: [
+                            .init(color: Color.white.opacity(0), location: 0),
+                            .init(color: Color.white.opacity(0.085), location: 0.5),
+                            .init(color: Color.white.opacity(0), location: 1)
+                        ]),
+                        startPoint: CGPoint(x: gx - 40, y: card.minY),
+                        endPoint: CGPoint(x: gx + 40, y: card.minY + card.height * 0.5)
+                    )
+                )
+            }
+        }
+    }
+
     static func drawOverlay(kind: WeatherKind, isNight: Bool, frames: [CGRect], size: CGSize,
                             t: TimeInterval, snowElapsed: TimeInterval, ctx: GraphicsContext) {
         switch kind {
@@ -721,6 +817,8 @@ enum WeatherSceneRenderer {
         case .snow:
             drawSnowForeground(ctx: ctx, frames: frames, size: size, t: t)
             drawSnowCaps(ctx: ctx, frames: frames, elapsed: snowElapsed, isNight: isNight)
+        case .cloudy where !isNight:
+            drawCloudySweep(ctx: ctx, frames: frames, size: size, t: t)
         default:
             break
         }
