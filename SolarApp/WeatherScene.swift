@@ -165,27 +165,21 @@ enum WeatherSceneRenderer {
         if !isNight {
             switch kind {
             case .sunny:
-                drawBank(ctx, "BankSunny", size: size, yFrac: 0.13, wFrac: 1.30, speed: 6, alpha: 0.88, phase: 0.13, t: t)
-                drawBank(ctx, "BankSunny", size: size, yFrac: 0.31, wFrac: 0.85, speed: 9, alpha: 0.45, phase: 0.61, t: t)
+                drawBank(ctx, "BankSunny", size: size, yFrac: 0.13, wFrac: 1.30, speed: 6, alpha: 0.92, phase: 0.13, t: t)
+                drawBank(ctx, "BankSunnyB", size: size, yFrac: 0.31, wFrac: 0.90, speed: 9, alpha: 0.60, phase: 0.61, t: t)
             case .cloudy:
-                drawBank(ctx, "BankCloudyA", size: size, yFrac: 0.08, wFrac: 1.34, speed: 5, alpha: 0.85, phase: 0.11, t: t)
-                drawBank(ctx, "BankCloudyB", size: size, yFrac: 0.22, wFrac: 1.00, speed: 8, alpha: 0.78, phase: 0.44, t: t)
-                drawBank(ctx, "BankCloudyC", size: size, yFrac: 0.37, wFrac: 1.10, speed: 11, alpha: 0.68, phase: 0.77, t: t)
-            case .rain:
-                drawBank(ctx, "BankRainA", size: size, yFrac: 0.08, wFrac: 1.38, speed: 6, alpha: 0.80, phase: 0.15, t: t)
-                drawBank(ctx, "BankRainB", size: size, yFrac: 0.26, wFrac: 1.02, speed: 9, alpha: 0.60, phase: 0.58, t: t)
+                drawBank(ctx, "BankCloudyA", size: size, yFrac: 0.08, wFrac: 1.34, speed: 5, alpha: 0.92, phase: 0.11, t: t)
+                drawBank(ctx, "BankCloudyB", size: size, yFrac: 0.22, wFrac: 1.00, speed: 8, alpha: 0.88, phase: 0.44, t: t)
+                drawBank(ctx, "BankCloudyC", size: size, yFrac: 0.37, wFrac: 1.10, speed: 11, alpha: 0.85, phase: 0.77, t: t)
             case .snow:
-                drawBank(ctx, "BankSnowA", size: size, yFrac: 0.12, wFrac: 1.18, speed: 5, alpha: 0.84, phase: 0.20, t: t)
-                drawBank(ctx, "BankSnowB", size: size, yFrac: 0.28, wFrac: 0.98, speed: 8, alpha: 0.68, phase: 0.60, t: t)
-            case .thunderstorm:
-                drawBank(ctx, "BankThunderA", size: size, yFrac: 0.04, wFrac: 1.54, speed: 7, alpha: 0.92, phase: 0.20, t: t)
-                drawBank(ctx, "BankThunderB", size: size, yFrac: 0.21, wFrac: 1.16, speed: 10, alpha: 0.80, phase: 0.62, t: t)
+                drawBank(ctx, "BankSnowA", size: size, yFrac: 0.12, wFrac: 1.18, speed: 5, alpha: 0.90, phase: 0.20, t: t)
+                drawBank(ctx, "BankSnowB", size: size, yFrac: 0.28, wFrac: 0.98, speed: 8, alpha: 0.85, phase: 0.60, t: t)
             }
         } else {
-            drawBank(ctx, "BankNightA", size: size, yFrac: 0.09, wFrac: 1.30, speed: 4, alpha: 0.60, phase: 0.12, t: t)
+            drawBank(ctx, "BankNightA", size: size, yFrac: 0.09, wFrac: 1.30, speed: 4, alpha: 0.80, phase: 0.12, t: t)
             if kind != .sunny {
-                drawBank(ctx, "BankNightB", size: size, yFrac: 0.24, wFrac: 1.02, speed: 7, alpha: 0.55, phase: 0.50, t: t)
-                drawBank(ctx, "BankNightA", size: size, yFrac: 0.37, wFrac: 0.92, speed: 9, alpha: 0.45, phase: 0.80, t: t)
+                drawBank(ctx, "BankNightB", size: size, yFrac: 0.24, wFrac: 1.02, speed: 7, alpha: 0.80, phase: 0.50, t: t)
+                drawBank(ctx, "BankNightA", size: size, yFrac: 0.37, wFrac: 0.92, speed: 9, alpha: 0.70, phase: 0.80, t: t)
             }
         }
 
