@@ -24,7 +24,7 @@ struct WeatherPreviewView: View {
             .padding(.horizontal, 20)
             .padding(.top, 96)
 
-            WeatherOverlay(kind: kind, framesStore: cardFrames)
+            WeatherOverlay(kind: kind, isNight: isNight, framesStore: cardFrames)
 
             VStack {
                 controlBar

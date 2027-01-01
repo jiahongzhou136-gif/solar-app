@@ -1,21 +1,13 @@
 import SwiftUI
 
-// MARK: - 天气场景（程序化渲染，替代静态背景图）
+// MARK: - 天气场景（体积云贴图 + 程序化天空/降水/闪电）
 //
-// 旧实现的问题：
-//  1) 背景是 4 张 ~1.5MB PNG + 独立漂移动画，另叠 RainLayer / LightningLayer / NightSkyLayer 三个 30fps Canvas；
-//     前景还有 RainOverlay/SnowOverlay 一个 30fps Canvas，同时 FlowBands 也常驻 30fps —— 最多 5~6 路逐帧重绘。
-//  2) 雨在背景里画一遍、前景再画一遍，两套算法互不相关。
-//  3) 前景 overlay `.ignoresSafeArea()` 展开后 Canvas 原点变成屏幕左上角，而卡片帧记录在安全区的
-//     "weatherSpace" 里，雨滴/积雪实际比卡片高出一个状态栏高度（~47~59pt）。
-//  4) 卡片帧变化直接改 ContentView 的 @State，滚动时每帧都会让整个主界面 body（含所有玻璃卡）重算。
-//
-// 新实现：
-//  - 一层程序化天空：渐变天空 / 太阳 / 月亮 / 星星 / 多层云 / 雨雪 / 雾 / 闪电，全部在一个 24fps Canvas 里画完。
-//  - 前景层只保留与卡片交互的部分（雨滴落在卡顶溅射、玻璃表面水珠下滑、雪在卡片顶部堆积、雷暴点亮卡片），
-//    坐标按 overlay 自身在 weatherSpace 里的原点换算，修掉偏移。
-//  - 卡片帧放进独立 ObservableObject，滚动时只重绘天气前景，不再带崩整个主界面。
-//  - 支持「减弱动态效果」：自动降帧/静止；无雨雪时不启动前景 Canvas。
+// 结构：
+//  - 背景：四段天空渐变 + 地平线大气光 + 星空/银河/流星/月牙/太阳光束 + 体积云贴图（多层视差）
+//          + 三层景深雨/雪 + 漂移雾带 + 顶部/底部压暗 + 雷暴云内闪电
+//  - 前景：卡片顶边雨滴截断/双层涟漪/水花、玻璃卡面水珠下滑（含停顿抖动）+ 雾滴、积雪随时间增厚、雷暴点亮卡片
+//  - 云图由 weather_sim/gen_clouds_final.py 程序化烘焙（fBm 密度 + 右上角光照法线着色），1536×768：
+//    CloudDay1/2、CloudNight1、CloudStorm1/2、CloudWisp1，Canvas 里按层 drawImage + 视差漂移。
 
 /// 卡片帧共享容器：把帧变化从 ContentView 的 state 里剥离出来。
 final class WeatherFrameStore: ObservableObject {
@@ -73,6 +65,7 @@ struct WeatherBackdrop: View {
 
 struct WeatherOverlay: View {
     let kind: WeatherKind
+    var isNight: Bool = false
     @ObservedObject var framesStore: WeatherFrameStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var snowStart = Date()
@@ -92,6 +85,7 @@ struct WeatherOverlay: View {
                         let now = timeline.date
                         WeatherSceneRenderer.drawOverlay(
                             kind: kind,
+                            isNight: isNight,
                             frames: localFrames,
                             size: size,
                             t: now.timeIntervalSinceReferenceDate,
@@ -131,60 +125,65 @@ enum WeatherSceneRenderer {
         let h = size.height
         guard w > 1, h > 1 else { return }
 
-        // 天空渐变
-        let stops = skyColors(kind: kind, isNight: isNight)
+        // 四段天空渐变：天顶 → 高空 → 低空 → 地平线
+        let colors = skyColors(kind: kind, isNight: isNight)
         ctx.fill(
             Path(CGRect(origin: .zero, size: size)),
             with: .linearGradient(
-                Gradient(colors: stops),
+                Gradient(stops: [
+                    .init(color: Color(hex: colors[0]), location: 0.0),
+                    .init(color: Color(hex: colors[1]), location: 0.38),
+                    .init(color: Color(hex: colors[2]), location: 0.72),
+                    .init(color: Color(hex: colors[3]), location: 1.0)
+                ]),
                 startPoint: .zero,
                 endPoint: CGPoint(x: 0, y: h)
             )
         )
 
+        // 地平线大气光
+        ctx.fill(
+            Path(CGRect(origin: .zero, size: size)),
+            with: .radialGradient(
+                Gradient(colors: [
+                    Color.white.opacity(kind == .sunny && !isNight ? 0.16 : 0.05),
+                    Color.white.opacity(0)
+                ]),
+                center: CGPoint(x: w * 0.5, y: h * 0.62),
+                startRadius: 10,
+                endRadius: w * 0.78
+            )
+        )
+
         if isNight {
             drawStars(ctx: ctx, size: size, kind: kind, t: t)
-        }
-
-        // 日月
-        if isNight {
             drawMoon(ctx: ctx, size: size, kind: kind)
         } else if kind == .sunny || kind == .cloudy {
-            drawSun(ctx: ctx, size: size, t: t, dim: kind == .cloudy ? 0.45 : 1.0)
+            drawSun(ctx: ctx, size: size, t: t,
+                    dim: kind == .cloudy ? 0.5 : 1.0,
+                    rays: kind == .sunny)
         }
 
-        // 云层
-        drawClouds(ctx: ctx, size: size, kind: kind, t: t)
+        drawClouds(ctx: ctx, size: size, kind: kind, isNight: isNight, t: t)
 
-        // 远处降水（在卡片后面）
         switch kind {
         case .rain:
-            drawRainField(ctx: ctx, size: size, t: t, count: 82, opacity: 0.95)
+            drawRainField(ctx: ctx, size: size, t: t, count: 90, opacity: 0.95, isNight: isNight)
         case .thunderstorm:
-            drawRainField(ctx: ctx, size: size, t: t, count: 120, opacity: 1.0)
+            drawRainField(ctx: ctx, size: size, t: t, count: 130, opacity: 1.0, isNight: isNight)
         case .snow:
-            drawSnowField(ctx: ctx, size: size, t: t, count: 76)
+            drawSnowField(ctx: ctx, size: size, t: t, isNight: isNight)
         default:
             break
         }
 
-        // 雾/霾：雨雪天底部蒙一层水汽
-        if kind == .rain || kind == .thunderstorm || kind == .snow || kind == .cloudy {
-            ctx.fill(
-                Path(CGRect(x: 0, y: h * 0.42, width: w, height: h * 0.58)),
-                with: .linearGradient(
-                    Gradient(colors: [.clear, Color(hex: 0xD7E4F0).opacity(kind == .cloudy ? 0.06 : 0.12)]),
-                    startPoint: CGPoint(x: 0, y: h * 0.42),
-                    endPoint: CGPoint(x: 0, y: h)
-                )
-            )
-        }
+        drawFog(ctx: ctx, size: size, kind: kind, isNight: isNight, t: t)
 
-        // 顶部轻微压暗：亮云飘到标题下也不糊掉白字
+        // 顶部压暗：亮云飘到标题下也不糊掉白字
         ctx.fill(
             Path(CGRect(x: 0, y: 0, width: w, height: h * 0.16)),
             with: .linearGradient(
-                Gradient(colors: [isNight ? Color.black.opacity(0.22) : Color(hex: 0x061426).opacity(0.20),
+                Gradient(colors: [isNight ? Color.black.opacity(0.26) : Color(hex: 0x061426).opacity(0.18),
                                   Color.black.opacity(0)]),
                 startPoint: .zero,
                 endPoint: CGPoint(x: 0, y: h * 0.16)
@@ -196,243 +195,430 @@ enum WeatherSceneRenderer {
         ctx.fill(
             Path(CGRect(x: 0, y: h * 0.38, width: w, height: h * 0.62)),
             with: .linearGradient(
-                Gradient(colors: [.clear, bottom.opacity(0.34), bottom.opacity(0.80)]),
+                Gradient(stops: [
+                    .init(color: bottom.opacity(0), location: 0.0),
+                    .init(color: bottom.opacity(0.38), location: 0.55),
+                    .init(color: bottom.opacity(0.84), location: 1.0)
+                ]),
                 startPoint: CGPoint(x: 0, y: h * 0.38),
                 endPoint: CGPoint(x: 0, y: h)
             )
         )
 
-        // 闪电（雷暴）
-        if kind == .thunderstorm, let pulse = lightningPulse(t) {
-            let glow = pulse.glow
-            ctx.fill(Path(CGRect(origin: .zero, size: size)),
-                     with: .color(Color.white.opacity(glow * 0.10)))
-            let bolt = boltPath(seed: pulse.cycle * 13, width: w, height: h * 0.52)
-            ctx.stroke(bolt, with: .color(Color(hex: 0xBBD6FF).opacity(glow * 0.48)), lineWidth: 3.8)
-            ctx.stroke(bolt, with: .color(Color.white.opacity(glow * 0.90)), lineWidth: 1.5)
-            if rnd(pulse.cycle * 3 + 7) > 0.55 {
-                let sub = boltPath(seed: pulse.cycle * 11 + 2, width: w, height: h * 0.36)
-                ctx.stroke(sub, with: .color(Color.white.opacity(glow * 0.62)), lineWidth: 0.9)
-            }
+        if kind == .thunderstorm {
+            drawLightning(ctx: ctx, size: size, isNight: isNight, t: t)
         }
     }
 
-    private static func skyColors(kind: WeatherKind, isNight: Bool) -> [Color] {
-        let hexes: [UInt32]
-        if isNight {
+    private static func skyColors(kind: WeatherKind, isNight: Bool) -> [UInt32] {
+        if !isNight {
             switch kind {
-            case .sunny:        hexes = [0x030814, 0x0A1A33, 0x16304F]
-            case .cloudy:       hexes = [0x070E1A, 0x142131, 0x243445]
-            case .rain:         hexes = [0x050B13, 0x101B27, 0x20303F]
-            case .snow:         hexes = [0x0E1825, 0x223141, 0x384959]
-            case .thunderstorm: hexes = [0x03070D, 0x0B141E, 0x16212E]
-            }
-        } else {
-            switch kind {
-            case .sunny:        hexes = [0x1B74D4, 0x5FB0F0, 0xC2E4F8]
-            case .cloudy:       hexes = [0x4C6C88, 0x86A0B6, 0xC6D4E0]
-            case .rain:         hexes = [0x1E2E40, 0x394D61, 0x5A6E80]
-            case .snow:         hexes = [0x6C839D, 0xA2B4C6, 0xDCE6EE]
-            case .thunderstorm: hexes = [0x0A1320, 0x1A293B, 0x2C3D50]
+            case .sunny:        return [0x0F5BC0, 0x2F86DD, 0x7FC2F2, 0xD8EFFB]
+            case .cloudy:       return [0x3E5871, 0x67839C, 0x9DB2C3, 0xCBD7E0]
+            case .rain:         return [0x0D1824, 0x1E3042, 0x374C5E, 0x566B7C]
+            case .snow:         return [0x546B85, 0x7C93AA, 0xADBECD, 0xDDE6ED]
+            case .thunderstorm: return [0x040A12, 0x0D1824, 0x1F2E3D, 0x3C4B5C]
             }
         }
-        return hexes.map { Color(hex: $0) }
+        switch kind {
+        case .sunny:        return [0x020611, 0x061228, 0x0E2442, 0x1A3858]
+        case .cloudy:       return [0x060C17, 0x101C2B, 0x1C2C3D, 0x2A3B4C]
+        case .rain:         return [0x04080F, 0x0C1621, 0x182635, 0x28394A]
+        case .snow:         return [0x0C1522, 0x1D2C3C, 0x324354, 0x46586A]
+        case .thunderstorm: return [0x02050A, 0x080F18, 0x131E2A, 0x22303F]
+        }
     }
+
+    // MARK: 星空 / 日月
 
     private static func drawStars(ctx: GraphicsContext, size: CGSize, kind: WeatherKind, t: TimeInterval) {
         let count: Int
         let dim: Double
         switch kind {
-        case .sunny:        count = 46; dim = 1.0
-        case .cloudy:       count = 18; dim = 0.55
-        case .snow:         count = 10; dim = 0.35
-        case .rain:         count = 6;  dim = 0.22
-        case .thunderstorm: count = 4;  dim = 0.18
+        case .sunny:        count = 96; dim = 1.0
+        case .cloudy:       count = 26; dim = 0.5
+        case .snow:         count = 14; dim = 0.32
+        case .rain:         count = 9;  dim = 0.20
+        case .thunderstorm: count = 6;  dim = 0.16
         }
         for i in 0..<count {
             let s1 = rnd(i * 37 + 5)
             let s2 = rnd(i * 61 + 11)
-            let x = s1 * size.width
-            let y = s2 * size.height * 0.62
-            let twinkle = 0.25 + 0.75 * abs(sin(t * (0.5 + s1 * 0.9) + s2 * 6.28))
-            let r = 0.6 + s2 * 1.1
+            let s3 = rnd(i * 23 + 7)
+            let x = CGFloat(s1) * size.width
+            let y = CGFloat(pow(s2, 1.25)) * size.height * 0.7
+            let tw = 0.28 + 0.72 * abs(sin(t * (0.4 + s3 * 0.9) + s1 * 12.56))
+            let r = CGFloat(0.55 + s3 * s3 * 1.7)
             ctx.fill(
                 Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
-                with: .color(Color.white.opacity(twinkle * 0.85 * dim))
+                with: .color(Color(hex: 0xEAF2FF).opacity(tw * (0.45 + s3 * 0.5) * dim))
             )
+            if s3 > 0.88 {
+                var cross = Path()
+                cross.move(to: CGPoint(x: x - r * 2.6, y: y))
+                cross.addLine(to: CGPoint(x: x + r * 2.6, y: y))
+                cross.move(to: CGPoint(x: x, y: y - r * 2.6))
+                cross.addLine(to: CGPoint(x: x, y: y + r * 2.6))
+                ctx.stroke(cross, with: .color(Color(hex: 0xEAF2FF).opacity(tw * 0.3 * dim)), lineWidth: 0.6)
+            }
         }
-        // 流星：每 9 秒一颗
-        let phase = (t / 9.0).truncatingRemainder(dividingBy: 1.0)
-        if phase < 0.085, dim > 0.4 {
-            let p = phase / 0.085
-            let sx = size.width * (0.10 + 0.55 * p)
-            let sy = size.height * (0.05 + 0.15 * p)
+        // 银河带
+        if dim > 0.45 {
+            for i in 0..<90 {
+                let s1 = rnd(i * 53 + 900)
+                let s2 = rnd(i * 29 + 1300)
+                let bx = CGFloat(s1) * size.width
+                let by = CGFloat(0.05 + s1 * 0.42) * size.height + CGFloat((s2 - 0.5) * 60)
+                let r = CGFloat(0.35 + s2 * 0.7)
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: bx, y: by, width: r, height: r)),
+                    with: .color(Color(hex: 0xD8E6FF).opacity((0.08 + s2 * 0.14) * dim))
+                )
+            }
+        }
+        // 流星
+        let ph = (t / 9.0).truncatingRemainder(dividingBy: 1.0)
+        if ph < 0.085 && dim > 0.4 {
+            let p = ph / 0.085
+            let sx = size.width * CGFloat(0.10 + 0.55 * p)
+            let sy = size.height * CGFloat(0.05 + 0.15 * p)
             var m = Path()
             m.move(to: CGPoint(x: sx, y: sy))
-            m.addLine(to: CGPoint(x: sx + 58, y: sy + 38))
+            m.addLine(to: CGPoint(x: sx + 72, y: sy + 46))
             ctx.stroke(
                 m,
                 with: .linearGradient(
-                    Gradient(colors: [Color.white.opacity(0.85), Color.white.opacity(0)]),
+                    Gradient(stops: [
+                        .init(color: Color.white.opacity(0.9), location: 0),
+                        .init(color: Color(hex: 0xCFE2FF).opacity(0.5), location: 0.25),
+                        .init(color: Color(hex: 0xCFE2FF).opacity(0), location: 1)
+                    ]),
                     startPoint: CGPoint(x: sx, y: sy),
-                    endPoint: CGPoint(x: sx + 58, y: sy + 38)
+                    endPoint: CGPoint(x: sx + 72, y: sy + 46)
                 ),
-                lineWidth: 1.3
+                style: StrokeStyle(lineWidth: 1.5, lineCap: .round)
             )
         }
     }
 
-    private static func drawSun(ctx: GraphicsContext, size: CGSize, t: TimeInterval, dim: Double) {
+    private static func drawSun(ctx: GraphicsContext, size: CGSize, t: TimeInterval, dim: Double, rays: Bool) {
         let c = CGPoint(x: size.width * 0.78, y: size.height * 0.15)
-        let haloR = min(size.width, size.height) * 0.46
+        let halo = min(size.width, size.height) * 0.52
         ctx.fill(
-            Path(ellipseIn: CGRect(x: c.x - haloR, y: c.y - haloR, width: haloR * 2, height: haloR * 2)),
+            Path(ellipseIn: CGRect(x: c.x - halo, y: c.y - halo, width: halo * 2, height: halo * 2)),
             with: .radialGradient(
-                Gradient(colors: [
-                    Color(hex: 0xFFF3C4).opacity(0.55 * dim),
-                    Color(hex: 0xFFE7A0).opacity(0.18 * dim),
-                    .clear
+                Gradient(stops: [
+                    .init(color: Color(hex: 0xFFFBE8).opacity(0.62 * dim), location: 0),
+                    .init(color: Color(hex: 0xFFF1BF).opacity(0.34 * dim), location: 0.18),
+                    .init(color: Color(hex: 0xFFE6A0).opacity(0.10 * dim), location: 0.55),
+                    .init(color: Color(hex: 0xFFE6A0).opacity(0), location: 1)
                 ]),
-                center: c, startRadius: 0, endRadius: haloR
+                center: c, startRadius: 0, endRadius: halo
             )
         )
-        // 多云（dim 低）时只留光晕，不露硬边白盘
+
+        // 太阳光束：缓慢旋转的扇形
+        if rays {
+            var fan = Path()
+            for i in 0..<7 {
+                let ang = Double(i) * .pi * 2 / 7 + 0.25 + t * 0.012
+                let half = 0.055 + 0.03 * sin(t * 0.35 + Double(i) * 1.7)
+                let len = size.width * 0.95
+                fan.move(to: c)
+                fan.addLine(to: CGPoint(x: c.x + CGFloat(cos(ang - half)) * len,
+                                        y: c.y + CGFloat(sin(ang - half)) * len))
+                fan.addLine(to: CGPoint(x: c.x + CGFloat(cos(ang + half)) * len,
+                                        y: c.y + CGFloat(sin(ang + half)) * len))
+                fan.closeSubpath()
+            }
+            ctx.fill(
+                fan,
+                with: .radialGradient(
+                    Gradient(stops: [
+                        .init(color: Color(hex: 0xFFF7DC).opacity(0.16), location: 0),
+                        .init(color: Color(hex: 0xFFF7DC).opacity(0.05), location: 0.5),
+                        .init(color: Color(hex: 0xFFF7DC).opacity(0), location: 1)
+                    ]),
+                    center: c, startRadius: 24, endRadius: size.width * 0.82
+                )
+            )
+        }
+
+        // 多云（dim 低）只留光晕，不露硬边白盘
         guard dim > 0.7 else { return }
-        let pulse = 1 + 0.035 * sin(t * 0.8)
-        let r = CGFloat(21.0 * pulse)
+        let r = CGFloat(20.5 * (1 + 0.03 * sin(t * 0.8)))
         ctx.fill(
             Path(ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2)),
             with: .radialGradient(
-                Gradient(colors: [Color.white.opacity(0.95), Color(hex: 0xFFF4CF).opacity(0.95)]),
-                center: c, startRadius: 0, endRadius: r
+                Gradient(stops: [
+                    .init(color: Color.white.opacity(0.98), location: 0),
+                    .init(color: Color(hex: 0xFFF8E2).opacity(0.96), location: 0.7),
+                    .init(color: Color(hex: 0xFFEBC0).opacity(0.9), location: 1)
+                ]),
+                center: CGPoint(x: c.x - r * 0.25, y: c.y - r * 0.25),
+                startRadius: 0, endRadius: r * 1.15
             )
         )
     }
 
     private static func drawMoon(ctx: GraphicsContext, size: CGSize, kind: WeatherKind) {
-        let visible: Double
+        let vis: Double
         switch kind {
-        case .sunny: visible = 1.0
-        case .cloudy: visible = 0.75
-        case .snow: visible = 0.45
-        case .rain: visible = 0.3
-        case .thunderstorm: visible = 0.22
+        case .sunny: vis = 1.0
+        case .cloudy: vis = 0.72
+        case .snow: vis = 0.42
+        case .rain: vis = 0.28
+        case .thunderstorm: vis = 0.20
         }
-        let c = CGPoint(x: size.width * 0.79, y: size.height * 0.15)
-        let haloR = min(size.width, size.height) * 0.30
+        let c = CGPoint(x: size.width * 0.80, y: size.height * 0.145)
+        let halo = min(size.width, size.height) * 0.34
         ctx.fill(
-            Path(ellipseIn: CGRect(x: c.x - haloR, y: c.y - haloR, width: haloR * 2, height: haloR * 2)),
+            Path(ellipseIn: CGRect(x: c.x - halo, y: c.y - halo, width: halo * 2, height: halo * 2)),
             with: .radialGradient(
-                Gradient(colors: [Color(hex: 0xBFD8FF).opacity(0.28 * visible), .clear]),
-                center: c, startRadius: 0, endRadius: haloR
+                Gradient(stops: [
+                    .init(color: Color(hex: 0xD9E7FF).opacity(0.36 * vis), location: 0),
+                    .init(color: Color(hex: 0xB6CEFF).opacity(0.12 * vis), location: 0.45),
+                    .init(color: Color(hex: 0xB6CEFF).opacity(0), location: 1)
+                ]),
+                center: c, startRadius: 8, endRadius: halo
             )
         )
+
+        // 月牙：外圆弧 + 内切圆弧采样成闭合路径（避免双圆 evenodd 溢出）
         let r: CGFloat = 21
-        var crescent = Path()
-        crescent.addEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
-        crescent.addEllipse(in: CGRect(x: c.x - r + 11, y: c.y - r - 5, width: r * 1.86, height: r * 1.86))
-        ctx.fill(crescent, with: .color(Color(hex: 0xE9F1FB).opacity(0.88 * visible)), style: FillStyle(eoFill: true))
+        let d: CGFloat = 13.5
+        let a = acos(Double(d / (2 * r)))
+        let segs = 30
+        var p = Path()
+        let startA = -a
+        let endA = a - Double.pi * 2
+        for i in 0...segs {
+            let ang = startA + (endA - startA) * Double(i) / Double(segs)
+            let pt = CGPoint(x: c.x + r * CGFloat(cos(ang)), y: c.y + r * CGFloat(sin(ang)))
+            if i == 0 { p.move(to: pt) } else { p.addLine(to: pt) }
+        }
+        for i in 1...segs {
+            let ang = Double.pi - a + (2 * a) * Double(i) / Double(segs)
+            p.addLine(to: CGPoint(x: c.x + d + r * CGFloat(cos(ang)),
+                                  y: c.y + r * CGFloat(sin(ang))))
+        }
+        p.closeSubpath()
+        ctx.fill(
+            p,
+            with: .linearGradient(
+                Gradient(colors: [Color.white.opacity(0.97 * vis), Color(hex: 0xCDDCEE).opacity(0.86 * vis)]),
+                startPoint: CGPoint(x: c.x - r, y: c.y - r),
+                endPoint: CGPoint(x: c.x + r * 0.4, y: c.y + r)
+            )
+        )
+        // 月面淡斑
+        ctx.fill(Path(ellipseIn: CGRect(x: c.x - 15.6, y: c.y - 5.6, width: 7.2, height: 7.2)),
+                 with: .color(Color(hex: 0x9FB4CE).opacity(0.20 * vis)))
+        ctx.fill(Path(ellipseIn: CGRect(x: c.x - 12.6, y: c.y + 6.4, width: 5.2, height: 5.2)),
+                 with: .color(Color(hex: 0x9FB4CE).opacity(0.20 * vis)))
     }
 
-    private static func drawClouds(ctx: GraphicsContext, size: CGSize, kind: WeatherKind, t: TimeInterval) {
-        // 按天气分别配色，避免多云/雪天一片死白
-        let count: Int
-        let topHex: UInt32
-        let midHex: UInt32
-        let alpha: Double
-        let speed: Double
-        var big: CGFloat = 1.0
-        switch kind {
-        case .sunny:
-            count = 4; topHex = 0xFDFEFF; midHex = 0xD4E6F1; alpha = 0.32; speed = 3.5
-        case .cloudy:
-            count = 11; topHex = 0xE6EEF5; midHex = 0x8FA6BA; alpha = 0.78; speed = 6.0; big = 1.06
-        case .rain:
-            count = 12; topHex = 0x56677A; midHex = 0x2A3A4B; alpha = 0.82; speed = 8.0
-        case .snow:
-            count = 9; topHex = 0xEDF3F8; midHex = 0xAFC2D2; alpha = 0.72; speed = 5.0
-        case .thunderstorm:
-            count = 14; topHex = 0x4E6074; midHex = 0x1E2A38; alpha = 0.88; speed = 9.0
-        }
+    // MARK: 云（体积贴图多层视差）
+
+    private static func drawSprite(_ ctx: GraphicsContext, _ name: String,
+                                   cx: CGFloat, cy: CGFloat, width: CGFloat, alpha: Double) {
+        guard width > 1, alpha > 0.01 else { return }
+        let img = ctx.resolve(Image(name))
+        let ratio: CGFloat = name.contains("Wisp") ? 0.25 : 0.5
+        let height = width * ratio
+        var layer = ctx
+        layer.opacity = alpha
+        layer.draw(img, in: CGRect(x: cx - width * 0.5, y: cy - height * 0.5,
+                                   width: width, height: height))
+    }
+
+    private static func drawClouds(ctx: GraphicsContext, size: CGSize, kind: WeatherKind,
+                                   isNight: Bool, t: TimeInterval) {
         let w = size.width
         let h = size.height
 
-        for i in 0..<count {
-            let s1 = rnd(i * 17 + 3)
-            let s2 = rnd(i * 31 + 5)
-            let s3 = rnd(i * 7 + 11)
-            let cw = w * CGFloat(0.32 + s1 * 0.38) * big
-            let ch = h * CGFloat(0.07 + s2 * 0.07)
-            let travel = w + cw * 1.4
-            let spd = CGFloat(speed * (0.55 + s1 * 0.9))
-            let px = (s3 * Double(travel) + t * Double(spd)).truncatingRemainder(dividingBy: Double(travel))
-            let cx = CGFloat(px) - cw * 0.7
-            // 下移到 0.09~0.39 高度带，避开顶部标题
-            let cy = h * CGFloat(0.09 + rnd(i * 41 + 9) * 0.30)
-
-            var p = Path()
-            // 底部椭圆压扁：软边积云，底缘不那么圆(避免裁切产生硬线)
-            p.addEllipse(in: CGRect(x: cx - cw * 0.50, y: cy - ch * 0.28, width: cw * 0.56, height: ch * 0.54))
-            p.addEllipse(in: CGRect(x: cx - cw * 0.24, y: cy - ch * 0.58, width: cw * 0.64, height: ch * 0.80))
-            p.addEllipse(in: CGRect(x: cx + cw * 0.04, y: cy - ch * 0.42, width: cw * 0.56, height: ch * 0.68))
-            p.addEllipse(in: CGRect(x: cx - cw * 0.12, y: cy - ch * 0.14, width: cw * 0.82, height: ch * 0.42))
-
-            let top = Color(hex: topHex).opacity(alpha)
-            let mid = Color(hex: midHex).opacity(alpha * 0.62)
-            ctx.fill(
-                p,
-                with: .radialGradient(
-                    Gradient(colors: [top, mid, .clear]),
-                    center: CGPoint(x: cx, y: cy - ch * 0.15),
-                    startRadius: 2,
-                    endRadius: cw * 0.62
-                )
-            )
+        // 高空卷云
+        if kind == .sunny || kind == .cloudy || kind == .snow {
+            let wispA: Double = isNight ? 0.30 : (kind == .sunny ? 0.50 : 0.32)
+            for i in 0..<4 {
+                let seed = 300 + i * 37
+                let width = w * CGFloat(0.85 + 0.45 * rnd(seed))
+                let travel = w + width * 1.15
+                let raw = (rnd(seed + 1) * Double(travel) + t * (2.0 + rnd(seed + 2) * 2.6))
+                    .truncatingRemainder(dividingBy: Double(travel))
+                let cx = CGFloat(raw) - width * 0.55
+                let cy = h * CGFloat(0.035 + 0.12 * rnd(seed + 3))
+                let a = wispA * (0.75 + 0.35 * rnd(seed + 4))
+                drawSprite(ctx, "CloudWisp1", cx: cx, cy: cy, width: width, alpha: a)
+            }
         }
+
+        var set: [String]
+        var count: Int
+        var wMin: Double, wMax: Double, yMin: Double, yMax: Double, speed: Double, alpha: Double
+        switch kind {
+        case .sunny:
+            set = isNight ? ["CloudNight1"] : ["CloudDay1", "CloudDay2"]
+            count = isNight ? 3 : 4
+            wMin = 0.58; wMax = 0.98; yMin = 0.17; yMax = 0.38; speed = 3.2
+            alpha = isNight ? 0.5 : 0.96
+        case .cloudy:
+            set = isNight ? ["CloudNight1"] : ["CloudNight1", "CloudDay1", "CloudDay2"]
+            count = 8; wMin = 0.78; wMax = 1.30; yMin = 0.10; yMax = 0.39; speed = 5.0
+            alpha = isNight ? 0.72 : 0.92
+        case .rain:
+            set = ["CloudStorm1", "CloudStorm2"]
+            count = 8; wMin = 0.92; wMax = 1.45; yMin = 0.02; yMax = 0.28; speed = 7.0
+            alpha = isNight ? 0.86 : 0.94
+        case .snow:
+            set = isNight ? ["CloudNight1"] : ["CloudDay1", "CloudDay2", "CloudNight1"]
+            count = 7; wMin = 0.72; wMax = 1.20; yMin = 0.11; yMax = 0.37; speed = 4.6
+            alpha = isNight ? 0.72 : 0.90
+        case .thunderstorm:
+            set = ["CloudStorm1", "CloudStorm2"]
+            count = 10; wMin = 1.0; wMax = 1.55; yMin = 0.0; yMax = 0.27; speed = 8.5
+            alpha = isNight ? 0.9 : 0.96
+        }
+
+        for i in 0..<count {
+            let seed = i * 89 + 17
+            let pick = Int(rnd(seed + 7) * Double(set.count)) % set.count
+            let name = set[pick]
+            let width = w * CGFloat(wMin + rnd(seed) * (wMax - wMin))
+            let travel = w + width * 1.12
+            let spd = speed * (0.60 + rnd(seed + 2) * 0.85)
+            let raw = (rnd(seed + 3) * Double(travel) + t * spd)
+                .truncatingRemainder(dividingBy: Double(travel))
+            let cx = CGFloat(raw) - width * 0.56
+            let cy = h * CGFloat(yMin + rnd(seed + 4) * (yMax - yMin))
+            let a = alpha * (0.86 + 0.14 * rnd(seed + 5))
+            drawSprite(ctx, name, cx: cx, cy: cy, width: width, alpha: a)
+        }
+
+        // 雨/雷暴低空碎云：小而快，制造纵深
+        if kind == .rain || kind == .thunderstorm {
+            let scud = kind == .thunderstorm ? 6 : 4
+            for i in 0..<scud {
+                let seed = 7100 + i * 47
+                let width = w * CGFloat(0.30 + rnd(seed) * 0.26)
+                let travel = w + width * 1.2
+                let raw = (rnd(seed + 2) * Double(travel) + t * (15 + rnd(seed + 3) * 11))
+                    .truncatingRemainder(dividingBy: Double(travel))
+                let cx = CGFloat(raw) - width * 0.6
+                let cy = h * CGFloat(0.20 + rnd(seed + 4) * 0.16)
+                drawSprite(ctx, i % 2 == 0 ? "CloudStorm1" : "CloudStorm2",
+                           cx: cx, cy: cy, width: width, alpha: isNight ? 0.55 : 0.68)
+            }
+        }
+    }
+
+    // MARK: 降水
+
+    private static func windAt(_ t: TimeInterval) -> Double {
+        3.5 + 3.0 * sin(t * 0.35) + 1.5 * sin(t * 0.9 + 1.3)
     }
 
     private static func drawRainField(ctx: GraphicsContext, size: CGSize, t: TimeInterval,
-                                      count: Int, opacity: Double) {
+                                      count: Int, opacity: Double, isNight: Bool) {
         let w = size.width
         let h = size.height
-        let dropColor = Color(hex: 0xD8E8F8)
-        for i in 0..<count {
-            let s1 = rnd(i * 53 + 1)
-            let s2 = rnd(i * 97 + 2)
-            let speed = 0.75 + s2 * 0.95
-            let phase = (t * speed + s1).truncatingRemainder(dividingBy: 1.0)
-            let fall = phase * phase
-            let x = CGFloat(s1) * (w + 140) - 70
-            let y = CGFloat(fall) * (h + 180) - 90
-            let len = CGFloat(10 + s2 * 16)
-            let slant = CGFloat(5 + s2 * 6)
-            var p = Path()
-            p.move(to: CGPoint(x: x, y: y))
-            p.addLine(to: CGPoint(x: x - slant, y: y + len))
-            ctx.stroke(
-                p,
-                with: .color(dropColor.opacity((0.10 + s2 * 0.16) * opacity)),
-                lineWidth: 0.8 + s2 * 0.7
-            )
+        let wind = windAt(t)
+        let col = Color(hex: isNight ? 0xBFD4E8 : 0xE2EEF9)
+        let layers: [(frac: Double, wMin: Double, wMax: Double, lMin: Double, lMax: Double,
+                      aMin: Double, aMax: Double, sMin: Double, sMax: Double)] = [
+            (0.55, 0.55, 0.95, 6, 12, 0.07, 0.15, 0.55, 0.85),
+            (0.30, 0.85, 1.35, 11, 20, 0.11, 0.22, 0.80, 1.25),
+            (0.15, 1.30, 2.00, 18, 32, 0.16, 0.28, 1.10, 1.60)
+        ]
+        var idx = 0
+        for L in layers {
+            let n = max(2, Int(Double(count) * L.frac))
+            for _ in 0..<n {
+                idx += 1
+                let s1 = rnd(idx * 53 + 1)
+                let s2 = rnd(idx * 97 + 2)
+                let s3 = rnd(idx * 31 + 9)
+                let speed = L.sMin + s2 * (L.sMax - L.sMin)
+                let phase = (t * speed + s1).truncatingRemainder(dividingBy: 1.0)
+                let fall = phase * phase
+                let x = CGFloat(s1) * (w + 160) - 80
+                let y = CGFloat(fall) * (h + 160) - 80
+                let len = CGFloat(L.lMin + s2 * (L.lMax - L.lMin))
+                let slant = CGFloat(wind * (0.55 + s3 * 0.9))
+                var p = Path()
+                p.move(to: CGPoint(x: x, y: y))
+                p.addLine(to: CGPoint(x: x - slant, y: y + len))
+                ctx.stroke(
+                    p,
+                    with: .color(col.opacity((L.aMin + s2 * (L.aMax - L.aMin)) * opacity)),
+                    lineWidth: CGFloat(L.wMin + s3 * (L.wMax - L.wMin))
+                )
+            }
         }
     }
 
-    private static func drawSnowField(ctx: GraphicsContext, size: CGSize, t: TimeInterval, count: Int) {
+    private static func drawSnowField(ctx: GraphicsContext, size: CGSize, t: TimeInterval, isNight: Bool) {
         let w = size.width
         let h = size.height
-        for i in 0..<count {
-            let s1 = rnd(i * 71 + 4)
-            let s2 = rnd(i * 43 + 8)
-            let speed = 0.16 + s2 * 0.16
-            let phase = (t * speed + s1).truncatingRemainder(dividingBy: 1.0)
-            let sway = sin(t * 0.55 + s1 * 6.28) * 13
-            let x = CGFloat(s1) * w + CGFloat(sway)
-            let y = CGFloat(phase) * (h + 110) - 55
-            let r = CGFloat(1.0 + s2 * 1.7)
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
-                with: .color(Color.white.opacity(0.30 + s1 * 0.42))
-            )
+        let col = Color(hex: isNight ? 0xE6EEF7 : 0xFFFFFF)
+        let layers: [(n: Int, rMin: Double, rMax: Double, aMin: Double, aMax: Double,
+                      sMin: Double, sMax: Double, sway: Double)] = [
+            (58, 0.55, 1.15, 0.22, 0.42, 0.08, 0.16, 7),
+            (28, 1.00, 1.90, 0.34, 0.58, 0.15, 0.25, 12),
+            (12, 1.80, 3.00, 0.50, 0.78, 0.24, 0.36, 18)
+        ]
+        var idx = 0
+        for L in layers {
+            for _ in 0..<L.n {
+                idx += 1
+                let s1 = rnd(idx * 71 + 4)
+                let s2 = rnd(idx * 43 + 8)
+                let s3 = rnd(idx * 23 + 2)
+                let speed = L.sMin + s2 * (L.sMax - L.sMin)
+                let phase = (t * speed + s1).truncatingRemainder(dividingBy: 1.0)
+                let swirl = sin(t * 0.5 + s1 * 6.28 + Double(idx) * 0.1) * L.sway
+                let x = CGFloat(s1) * (w + 40) - 20 + CGFloat(swirl)
+                let y = CGFloat(phase) * (h + 100) - 50
+                let r = CGFloat(L.rMin + s3 * (L.rMax - L.rMin))
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                    with: .color(col.opacity(L.aMin + s2 * (L.aMax - L.aMin)))
+                )
+            }
+        }
+    }
+
+    private static func drawFog(ctx: GraphicsContext, size: CGSize, kind: WeatherKind,
+                                isNight: Bool, t: TimeInterval) {
+        guard kind == .rain || kind == .snow || kind == .thunderstorm || kind == .cloudy else { return }
+        let w = size.width
+        let h = size.height
+        let col = Color(hex: isNight ? 0x8FA6BD : 0xDCE8F2)
+        let baseA: Double = kind == .snow ? 0.10 : (kind == .cloudy ? 0.05 : 0.07)
+        for i in 0..<3 {
+            let s1 = rnd(i * 37 + 61)
+            let s2 = rnd(i * 59 + 17)
+            let travel = Double(w) + 300
+            let raw = (s1 * travel + t * (3 + s2 * 4)).truncatingRemainder(dividingBy: travel)
+            let cx = CGFloat(raw) - 150
+            let cy = h * CGFloat(0.34 + Double(i) * 0.065 + s2 * 0.03)
+            let rx = w * CGFloat(0.5 + s2 * 0.35)
+            let ry = h * CGFloat(0.045 + s1 * 0.03)
+            ctx.drawLayer { layer in
+                layer.translateBy(x: cx, y: cy)
+                layer.scaleBy(x: 1, y: ry / rx)
+                layer.fill(
+                    Path(ellipseIn: CGRect(x: -rx, y: -rx, width: rx * 2, height: rx * 2)),
+                    with: .radialGradient(
+                        Gradient(stops: [
+                            .init(color: col.opacity(baseA), location: 0),
+                            .init(color: col.opacity(baseA * 0.5), location: 0.6),
+                            .init(color: col.opacity(0), location: 1)
+                        ]),
+                        center: .zero, startRadius: 0, endRadius: rx
+                    )
+                )
+            }
         }
     }
 
@@ -448,25 +634,27 @@ enum WeatherSceneRenderer {
         let d = abs(within - at)
         guard d < 0.22 else { return nil }
         var glow = 1.0 - d / 0.22
+        glow = glow * glow
         glow *= 0.62 + 0.38 * abs(sin(within * 86.0))
         return (glow, cycle)
     }
 
-    private static func boltPath(seed: Int, width: CGFloat, height: CGFloat) -> Path {
+    private static func boltPath(seed: Int, width: CGFloat, height: CGFloat) -> (path: Path, startX: CGFloat) {
         var p = Path()
-        var x = width * (0.18 + CGFloat(rnd(seed)) * 0.64)
+        let startX = width * (0.18 + CGFloat(rnd(seed)) * 0.64)
+        var x = startX
         var y: CGFloat = -8
         p.move(to: CGPoint(x: x, y: y))
-        let segments = 7 + Int(rnd(seed + 5) * 6)
+        let segments = 8 + Int(rnd(seed + 5) * 6)
         for i in 1...segments {
-            let hVal = rnd(seed * 13 + i)
-            let nx = x + CGFloat(hVal - 0.5) * width * 0.30
+            let hv = rnd(seed * 13 + i)
+            let nx = x + CGFloat(hv - 0.5) * width * 0.28 + (i > 2 ? (x - startX) * -0.02 : 0)
             let ny = y + height / CGFloat(segments)
             p.addLine(to: CGPoint(x: nx, y: ny))
-            if hVal > 0.62 {
+            if hv > 0.58 {
                 let h2 = rnd(seed * 17 + i * 3)
-                let bx = nx + CGFloat(h2 - 0.5) * width * 0.16
-                let by = ny + height * 0.07
+                let bx = nx + CGFloat(h2 - 0.5) * width * 0.18
+                let by = ny + height * CGFloat(0.05 + h2 * 0.08)
                 p.move(to: CGPoint(x: nx, y: ny))
                 p.addLine(to: CGPoint(x: bx, y: by))
                 p.move(to: CGPoint(x: nx, y: ny))
@@ -474,12 +662,52 @@ enum WeatherSceneRenderer {
             x = nx
             y = ny
         }
-        return p
+        return (p, startX)
     }
 
-    // MARK: 前景（降雨/降雪与卡片交互）
+    private static func drawLightning(ctx: GraphicsContext, size: CGSize, isNight: Bool, t: TimeInterval) {
+        guard let pulse = lightningPulse(t) else { return }
+        let w = size.width
+        let h = size.height
+        let glow = pulse.glow
+        let bolt = boltPath(seed: pulse.cycle * 13, width: w, height: h * 0.50)
 
-    static func drawOverlay(kind: WeatherKind, frames: [CGRect], size: CGSize,
+        // 云内局部照亮（不是整屏泛白）
+        ctx.fill(
+            Path(CGRect(origin: .zero, size: size)),
+            with: .radialGradient(
+                Gradient(stops: [
+                    .init(color: Color(hex: 0xE8F0FF).opacity(glow * 0.42), location: 0),
+                    .init(color: Color(hex: 0xBFD4FF).opacity(glow * 0.18), location: 0.35),
+                    .init(color: Color(hex: 0xBFD4FF).opacity(0), location: 1)
+                ]),
+                center: CGPoint(x: bolt.startX, y: h * 0.16),
+                startRadius: 10, endRadius: w * 0.85
+            )
+        )
+        ctx.fill(Path(CGRect(origin: .zero, size: size)),
+                 with: .color(Color(hex: isNight ? 0x8FA9CC : 0xFFFFFF)
+                    .opacity(glow * (isNight ? 0.05 : 0.045))))
+
+        ctx.stroke(bolt.path, with: .color(Color(hex: 0x9FC6FF).opacity(glow * 0.22)),
+                   style: StrokeStyle(lineWidth: 11, lineCap: .round, lineJoin: .round))
+        ctx.stroke(bolt.path, with: .color(Color(hex: 0xD6E6FF).opacity(glow * 0.55)),
+                   style: StrokeStyle(lineWidth: 4.2, lineCap: .round, lineJoin: .round))
+        ctx.stroke(bolt.path, with: .color(Color.white.opacity(glow * 0.96)),
+                   style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
+
+        if rnd(pulse.cycle * 3 + 7) > 0.5 {
+            let sub = boltPath(seed: pulse.cycle * 11 + 2, width: w, height: h * 0.34)
+            ctx.stroke(sub.path, with: .color(Color(hex: 0xCFE2FF).opacity(glow * 0.28)),
+                       style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+            ctx.stroke(sub.path, with: .color(Color.white.opacity(glow * 0.62)),
+                       style: StrokeStyle(lineWidth: 0.9, lineCap: .round, lineJoin: .round))
+        }
+    }
+
+    // MARK: 前景（雨雪与卡片交互）
+
+    static func drawOverlay(kind: WeatherKind, isNight: Bool, frames: [CGRect], size: CGSize,
                             t: TimeInterval, snowElapsed: TimeInterval, ctx: GraphicsContext) {
         switch kind {
         case .rain:
@@ -487,47 +715,42 @@ enum WeatherSceneRenderer {
         case .thunderstorm:
             drawRainForeground(ctx: ctx, frames: frames, size: size, t: t, intensity: 1.0)
             if let pulse = lightningPulse(t) {
-                // 闪电也照亮前景卡片（画在卡片之上，轻微泛白）
                 ctx.fill(Path(CGRect(origin: .zero, size: size)),
-                         with: .color(Color.white.opacity(pulse.glow * 0.07)))
+                         with: .color(Color.white.opacity(pulse.glow * 0.055)))
             }
         case .snow:
             drawSnowForeground(ctx: ctx, frames: frames, size: size, t: t)
-            drawSnowCaps(ctx: ctx, frames: frames, elapsed: snowElapsed)
+            drawSnowCaps(ctx: ctx, frames: frames, elapsed: snowElapsed, isNight: isNight)
         default:
             break
         }
     }
 
-    private static func drawRainForeground(ctx: GraphicsContext, frames: [CGRect],
-                                           size: CGSize, t: TimeInterval, intensity: Double) {
+    private static func drawRainForeground(ctx: GraphicsContext, frames: [CGRect], size: CGSize,
+                                           t: TimeInterval, intensity: Double) {
         let w = size.width
         let h = size.height
         let count = Int(26 * intensity) + 12
+        let wind = windAt(t)
 
-        // 1) 近景雨滴：被卡片挡住（在卡片顶面终止），不再穿过玻璃卡
+        // 近景雨滴：被卡顶截断，不再穿卡
         for i in 0..<count {
             let s1 = rnd(i * 89 + i / 13 + 1)
             let s2 = rnd(i * 47 + 3)
+            let s3 = rnd(i * 61 + 5)
             let speed = 0.62 + s2 * 0.45
             let phase = (t * speed + s1).truncatingRemainder(dividingBy: 1.0)
             let x = CGFloat(s1) * (w + 120) - 60
             let y = CGFloat(phase) * (h + 220) - 110
             let len0 = CGFloat(14 + s2 * 20)
-            let slant = CGFloat(6 + s2 * 7)
+            let slant = CGFloat(wind * (0.8 + s3 * 0.7))
             let tipX = x - slant
 
             var visible = true
             var drawLen = len0
             for card in frames where tipX >= card.minX && tipX <= card.maxX {
-                let top = card.minY
-                if y >= top {
-                    visible = false
-                    break
-                }
-                if y + len0 >= top {
-                    drawLen = max(0, top - y)
-                }
+                if y >= card.minY { visible = false; break }
+                if y + len0 >= card.minY { drawLen = max(0, card.minY - y) }
             }
             guard visible, drawLen > 1 else { continue }
 
@@ -537,10 +760,8 @@ enum WeatherSceneRenderer {
             ctx.stroke(
                 p,
                 with: .linearGradient(
-                    Gradient(colors: [
-                        Color(hex: 0xEAF4FF).opacity(0.58 + s2 * 0.28),
-                        Color(hex: 0xEAF4FF).opacity(0)
-                    ]),
+                    Gradient(colors: [Color(hex: 0xEAF4FF).opacity(0.62 + s2 * 0.28),
+                                      Color(hex: 0xEAF4FF).opacity(0)]),
                     startPoint: CGPoint(x: x, y: y),
                     endPoint: CGPoint(x: x - slant, y: y + drawLen)
                 ),
@@ -548,178 +769,223 @@ enum WeatherSceneRenderer {
             )
         }
 
-        // 2) 卡片联动：卡顶湿润高光 + 顶面溅射 + 玻璃表面水珠下滑
+        // 卡片联动
         for (index, card) in frames.enumerated() {
-            // 卡顶湿润高光：玻璃边缘被雨打湿
-            let inset: CGFloat = 14
-            let wetLine = Path { p in
-                p.move(to: CGPoint(x: card.minX + inset, y: card.minY + 1.2))
-                p.addLine(to: CGPoint(x: card.maxX - inset, y: card.minY + 1.2))
-            }
+            let inset: CGFloat = 16
+            var wet = Path()
+            wet.move(to: CGPoint(x: card.minX + inset, y: card.minY + 1.2))
+            wet.addLine(to: CGPoint(x: card.maxX - inset, y: card.minY + 1.2))
             ctx.stroke(
-                wetLine,
+                wet,
                 with: .linearGradient(
                     Gradient(colors: [Color(hex: 0xEAF4FF).opacity(0),
-                                      Color(hex: 0xEAF4FF).opacity(0.38),
+                                      Color(hex: 0xEAF4FF).opacity(0.40),
                                       Color(hex: 0xEAF4FF).opacity(0)]),
                     startPoint: CGPoint(x: card.minX + inset, y: 0),
                     endPoint: CGPoint(x: card.maxX - inset, y: 0)
                 ),
-                lineWidth: 1.2
+                lineWidth: 1.3
             )
+            drawCardFrost(ctx: ctx, card: card, t: t, seed: index * 53 + 5)
             drawCardSplashes(ctx: ctx, card: card, t: t, seed: index * 131 + 17)
             drawCardBeads(ctx: ctx, card: card, t: t, seed: index * 173 + 29)
         }
     }
 
-    /// 雨滴落在卡片顶边的水花：小圆环扩散 + 飞溅水珠
     private static func drawCardSplashes(ctx: GraphicsContext, card: CGRect, t: TimeInterval, seed: Int) {
         guard card.width > 60 else { return }
         let n = max(4, min(8, Int(card.width / 56)))
         for j in 0..<n {
             let s1 = rnd(seed + j * 29)
             let s2 = rnd(seed + j * 53 + 5)
-            let period = 0.9 + s2 * 0.9
+            let period = 0.85 + s2 * 0.9
             let prog = ((t / period) + s1).truncatingRemainder(dividingBy: 1.0)
             guard prog < 0.42 else { continue }
             let p = prog / 0.42
             let x = card.minX + 14 + CGFloat(s1) * (card.width - 28)
-            let fade = (1 - p) * 0.72
-            let radius = CGFloat(2.4 + p * 10)
-            let ring = CGRect(x: x - radius, y: card.minY - radius * 0.55,
-                              width: radius * 2, height: radius * 1.1)
-            ctx.stroke(Path(ellipseIn: ring),
-                       with: .color(Color(hex: 0xEAF4FF).opacity(fade)), lineWidth: 1.1)
-            for k in 0..<3 {
+            let fade = (1 - p) * (1 - p) * 0.75
+            let radius = CGFloat(2.2 + p * 11)
+            ctx.stroke(
+                Path(ellipseIn: CGRect(x: x - radius, y: card.minY - radius * 0.5,
+                                       width: radius * 2, height: radius)),
+                with: .color(Color(hex: 0xEAF4FF).opacity(fade)), lineWidth: 1.1
+            )
+            ctx.stroke(
+                Path(ellipseIn: CGRect(x: x - radius * 0.55, y: card.minY - radius * 0.28,
+                                       width: radius * 1.1, height: radius * 0.56)),
+                with: .color(Color(hex: 0xEAF4FF).opacity(fade * 0.55)), lineWidth: 0.8
+            )
+            for k in 0..<4 {
                 let a = rnd(seed + j * 11 + k) * 6.28
-                let dist = CGFloat(p * (4 + rnd(seed + k * 7 + j) * 6))
-                let dx = CGFloat(cos(a)) * dist
-                let dy = -abs(CGFloat(sin(a))) * dist * 0.8
-                let r: CGFloat = 0.8 + p * 0.8
+                let dist = p * (4 + rnd(seed + k * 7 + j) * 8)
+                let dx = CGFloat(cos(a) * dist)
+                let dy = CGFloat(-abs(sin(a)) * dist * 0.9 + p * p * 3)
+                let r = CGFloat(0.7 + p * (0.7 + rnd(seed + k * 3 + j) * 0.6))
                 ctx.fill(
                     Path(ellipseIn: CGRect(x: x + dx, y: card.minY + dy, width: r, height: r)),
-                    with: .color(Color(hex: 0xEAF4FF).opacity(fade * 0.9))
+                    with: .color(Color(hex: 0xEAF4FF).opacity(fade * 0.95))
                 )
             }
         }
     }
 
-    /// 玻璃卡片上的水珠：沿卡面缓慢下滑，拖细尾迹
     private static func drawCardBeads(ctx: GraphicsContext, card: CGRect, t: TimeInterval, seed: Int) {
         guard card.width > 60, card.height > 60 else { return }
         let n = max(3, min(6, Int(card.width / 64)))
         for j in 0..<n {
             let s1 = rnd(seed + j * 41 + 2)
             let s2 = rnd(seed + j * 67 + 9)
+            let s3 = rnd(seed + j * 17 + 5)
             let period = 7.0 + s2 * 8.0
             let prog = ((t / period) + s1).truncatingRemainder(dividingBy: 1.0)
-            let fadeIn = min(1.0, prog * 8)
-            let fadeOut = min(1.0, max(0.0, (1 - prog) * 5))
-            let alpha = fadeIn * fadeOut * (0.62 + s2 * 0.25)
+            let alpha = min(1.0, prog * 8) * min(1.0, max(0.0, (1 - prog) * 5)) * (0.60 + s2 * 0.26)
             guard alpha > 0.02 else { continue }
-            // 轻微左右摆动，避免一排钉子似的直线
-            let wobble = sin(CGFloat(prog) * 11 + CGFloat(s1) * 6.28) * 1.6
+            // 间歇性停顿 + 轻微左右摆动，避免一排直钉子
+            let sticky = prog + 0.022 * sin(prog * 42 + s3 * 6.28)
+            let wobble = CGFloat(sin(CGFloat(prog) * 11 + CGFloat(s1) * 6.28) * 1.8)
             let x = card.minX + 12 + CGFloat(s1) * (card.width - 24) + wobble
-            let y = card.minY + 8 + CGFloat(prog) * (card.height - 22)
+            let y = card.minY + 8 + CGFloat(sticky) * (card.height - 22)
             let trail = CGFloat(14 + s2 * 22)
-            // 尾迹
             var tp = Path()
             tp.move(to: CGPoint(x: x, y: y - trail))
             tp.addLine(to: CGPoint(x: x, y: y))
             ctx.stroke(
                 tp,
                 with: .linearGradient(
-                    Gradient(colors: [Color(hex: 0xEAF4FF).opacity(0), Color(hex: 0xEAF4FF).opacity(alpha * 0.7)]),
+                    Gradient(colors: [Color(hex: 0xEAF4FF).opacity(0),
+                                      Color(hex: 0xEAF4FF).opacity(alpha * 0.62)]),
                     startPoint: CGPoint(x: x, y: y - trail),
                     endPoint: CGPoint(x: x, y: y)
                 ),
-                lineWidth: 1.5
+                lineWidth: 1.4
             )
-            // 水珠本体 + 高光
             let r = CGFloat(1.8 + s2 * 1.4)
+            // 下方折射暗边
             ctx.fill(
-                Path(ellipseIn: CGRect(x: x - r, y: y - r * 1.15, width: r * 2, height: r * 2.3)),
-                with: .color(Color(hex: 0xDCEBFA).opacity(alpha))
+                Path(ellipseIn: CGRect(x: x - r * 1.02, y: y - r * 1.0, width: r * 2.04, height: r * 2.4)),
+                with: .color(Color(hex: 0xBFD8EE).opacity(alpha * 0.45))
             )
+            // 水珠本体
             ctx.fill(
-                Path(ellipseIn: CGRect(x: x - r * 0.45, y: y - r * 0.75, width: r * 0.7, height: r * 0.7)),
+                Path(ellipseIn: CGRect(x: x - r * 0.92, y: y - r * 1.12, width: r * 1.84, height: r * 2.24)),
+                with: .color(Color(hex: 0xE4F1FC).opacity(alpha * 0.9))
+            )
+            // 高光
+            let hr = r * 0.36
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: x - r * 0.28 - hr, y: y - r * 0.42 - hr, width: hr * 2, height: hr * 2)),
                 with: .color(Color.white.opacity(alpha * 0.95))
             )
         }
     }
 
-    private static func drawSnowForeground(ctx: GraphicsContext, frames: [CGRect],
-                                           size: CGSize, t: TimeInterval) {
+    private static func drawCardFrost(ctx: GraphicsContext, card: CGRect, t: TimeInterval, seed: Int) {
+        guard card.height >= 60 else { return }
+        for j in 0..<14 {
+            let s1 = rnd(seed + j * 23 + 3)
+            let s2 = rnd(seed + j * 47 + 11)
+            let s3 = rnd(seed + j * 13 + 7)
+            let x = card.minX + 8 + CGFloat(s1) * (card.width - 16)
+            let y = card.minY + 8 + CGFloat(s2) * (card.height - 16)
+            let r = CGFloat(0.5 + s3 * 0.9)
+            let tw = 0.25 + 0.25 * abs(sin(t * 0.6 + s1 * 12.56))
+            ctx.fill(
+                Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
+                with: .color(Color(hex: 0xEAF4FF).opacity(tw * 0.55))
+            )
+        }
+    }
+
+    private static func drawSnowForeground(ctx: GraphicsContext, frames: [CGRect], size: CGSize, t: TimeInterval) {
         let w = size.width
         let h = size.height
-        for i in 0..<30 {
+        let wind = windAt(t) * 0.6
+        for i in 0..<32 {
             let s1 = rnd(i * 71 + i / 9 + 21)
             let s2 = rnd(i * 43 + 7)
-            let speed = 0.18 + s2 * 0.16
+            let s3 = rnd(i * 19 + 3)
+            let speed = 0.18 + s2 * 0.18
             let phase = (t * speed + s1).truncatingRemainder(dividingBy: 1.0)
-            let sway = sin(t * 0.6 + s1 * 6.28) * 14
-            let x = CGFloat(s1) * w + CGFloat(sway)
+            let sway = sin(t * 0.65 + s1 * 6.28 + Double(i)) * 15 + wind * 4
+            let x = CGFloat(s1) * (w + 30) - 15 + CGFloat(sway)
             let y = CGFloat(phase) * (h + 120) - 60
-            let r = CGFloat(1.1 + s2 * 1.8)
-
-            // 落到卡片上就被挡住（进入卡面范围不画，由顶部积雪接收）
+            let r = CGFloat(1.0 + s3 * 1.9)
             var blocked = false
             for card in frames where x >= card.minX && x <= card.maxX && y >= card.minY {
                 blocked = true
                 break
             }
             if blocked { continue }
-
             ctx.fill(
                 Path(ellipseIn: CGRect(x: x, y: y, width: r, height: r)),
-                with: .color(Color.white.opacity(0.45 + s2 * 0.35))
+                with: .color(Color.white.opacity(0.40 + s2 * 0.38))
             )
         }
     }
 
-    /// 卡片顶部积雪：刚下时薄，随停留时间变厚（上限 15pt），带起伏与明暗
-    private static func drawSnowCaps(ctx: GraphicsContext, frames: [CGRect], elapsed: TimeInterval) {
+    private static func drawSnowCaps(ctx: GraphicsContext, frames: [CGRect],
+                                     elapsed: TimeInterval, isNight: Bool) {
         let depth = CGFloat(4.5 + min(11.0, max(0, elapsed) / 5.5))
         for (index, card) in frames.enumerated() {
             let w = card.width
             guard w > 60 else { continue }
-            let inset: CGFloat = 12
+            let inset: CGFloat = 11
             let left = card.minX + inset
             let right = card.maxX - inset
             let top = card.minY
-            let segs = max(5, Int(w / 18))
+            let segs = max(6, Int(w / 15))
 
             var p = Path()
             p.move(to: CGPoint(x: left, y: top + 1.5))
             for j in 0...segs {
                 let f = CGFloat(j) / CGFloat(segs)
                 let xx = left + (right - left) * f
-                let bump = CGFloat(rnd(index * 97 + j * 13 + 3)) * depth * 0.55
-                let wave = CGFloat(sin(f * 9.0 + CGFloat(index))) * 1.6
-                let edge = sin(f * CGFloat.pi) // 两端收薄，贴合卡片圆角
-                let y = top - depth * (0.25 + 0.62 * edge) - bump * edge + wave * 0.4
+                let bump = CGFloat(rnd(index * 97 + j * 13 + 3)) * depth * 0.58
+                let wave = sin(f * 8 + CGFloat(index)) * 1.5
+                let edge = sin(f * .pi)
+                let y = top - depth * (0.28 + 0.62 * edge) - bump * edge + wave * 0.4
                 p.addLine(to: CGPoint(x: xx, y: y))
             }
             p.addLine(to: CGPoint(x: right, y: top + 1.5))
             p.closeSubpath()
 
+            let topColor = isNight ? Color(hex: 0xF2F7FC) : Color.white
+            let botColor = isNight ? Color(hex: 0x9DB3C8) : Color(hex: 0xC7D7E5)
             ctx.fill(
                 p,
                 with: .linearGradient(
-                    Gradient(colors: [
-                        Color.white.opacity(0.95),
-                        Color.white.opacity(0.74),
-                        Color(hex: 0xC7D7E5).opacity(0.52)
+                    Gradient(stops: [
+                        .init(color: topColor.opacity(0.97), location: 0),
+                        .init(color: Color.white.opacity(0.80), location: 0.55),
+                        .init(color: botColor.opacity(0.58), location: 1)
                     ]),
                     startPoint: CGPoint(x: 0, y: top - depth - 2),
                     endPoint: CGPoint(x: 0, y: top + 3)
                 )
             )
-            // 顶面高光
+            ctx.stroke(p, with: .color(Color(hex: 0x8FA9BF).opacity(0.35)), lineWidth: 0.8)
             var hl = Path()
-            hl.move(to: CGPoint(x: left + 10, y: top - depth * 0.72))
-            hl.addLine(to: CGPoint(x: right - 10, y: top - depth * 0.72))
-            ctx.stroke(hl, with: .color(Color.white.opacity(0.55)), lineWidth: 1.0)
+            hl.move(to: CGPoint(x: left + 8, y: top - depth * 0.70))
+            hl.addLine(to: CGPoint(x: right - 8, y: top - depth * 0.70))
+            ctx.stroke(
+                hl,
+                with: .linearGradient(
+                    Gradient(colors: [Color.white.opacity(0), Color.white.opacity(0.75), Color.white.opacity(0)]),
+                    startPoint: CGPoint(x: left, y: 0),
+                    endPoint: CGPoint(x: right, y: 0)
+                ),
+                lineWidth: 1.0
+            )
+            for j in 0..<5 {
+                let s1 = rnd(index * 31 + j * 7 + 2)
+                let tx = left + 8 + CGFloat(s1) * (right - left - 16)
+                let ty = top - depth * CGFloat(0.35 + rnd(index * 17 + j * 5) * 0.4)
+                let r = CGFloat(0.6)
+                ctx.fill(
+                    Path(ellipseIn: CGRect(x: tx, y: ty, width: r, height: r)),
+                    with: .color(Color.white.opacity(0.55))
+                )
+            }
         }
     }
 }

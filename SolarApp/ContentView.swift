@@ -183,7 +183,7 @@ struct ContentView: View {
                     configHint
                 }
 
-                WeatherOverlay(kind: data.weather, framesStore: weatherFrames)
+                WeatherOverlay(kind: data.weather, isNight: data.isNight, framesStore: weatherFrames)
             }
             .coordinateSpace(name: "weatherSpace")
             .onPreferenceChange(WeatherCardFrames.self) { weatherFrames.update($0) }
