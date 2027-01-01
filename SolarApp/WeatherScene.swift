@@ -128,7 +128,7 @@ enum WeatherSceneRenderer {
         let h = size.height
         guard w > 1, h > 1 else { return }
 
-        // ---- 实拍天空：Ken-Burns 慢漂 ----
+        // ---- 实拍天空：Ken-Burns 慢漂 + 天气切换 1s 交叉淡化 ----
         let base: String
         if isNight {
             base = "SkyNight"
@@ -141,10 +141,24 @@ enum WeatherSceneRenderer {
             case .thunderstorm: base = "SkyThunder"
             }
         }
+        let key = SceneKey(kind: kind, night: isNight)
+        if key != fadeKey {
+            fadePrevBase = fadeKey.map { baseName(for: $0.kind, night: $0.night) }
+            fadeSwitchT = t
+            fadeKey = key
+        }
+        var fade: Double = 1
+        if fadePrevBase != nil {
+            let x = min(max((t - fadeSwitchT) / 1.0, 0), 1)
+            fade = x * x * (3 - 2 * x)
+        }
         drawSkyPhoto(ctx, base, size: size, t: t)
+        if let prev = fadePrevBase, fade < 1, prev != base {
+            drawSkyPhoto(ctx, prev, size: size, t: t, alpha: 1 - fade)
+        }
         if isNight && kind != .sunny {
             ctx.fill(Path(CGRect(origin: .zero, size: size)),
-                     with: .color(Color.black.opacity(0.34)))
+                     with: .color(Color.black.opacity(0.34 * fade)))
         }
 
         // ---- 真实照片云带漂移 ----
@@ -154,9 +168,9 @@ enum WeatherSceneRenderer {
                 drawBank(ctx, "BankSunny", size: size, yFrac: 0.13, wFrac: 1.30, speed: 6, alpha: 0.88, phase: 0.13, t: t)
                 drawBank(ctx, "BankSunny", size: size, yFrac: 0.31, wFrac: 0.85, speed: 9, alpha: 0.45, phase: 0.61, t: t)
             case .cloudy:
-                drawBank(ctx, "BankCloudyA", size: size, yFrac: 0.08, wFrac: 1.34, speed: 5, alpha: 0.95, phase: 0.11, t: t)
-                drawBank(ctx, "BankCloudyB", size: size, yFrac: 0.22, wFrac: 1.00, speed: 8, alpha: 0.88, phase: 0.44, t: t)
-                drawBank(ctx, "BankCloudyC", size: size, yFrac: 0.37, wFrac: 1.10, speed: 11, alpha: 0.78, phase: 0.77, t: t)
+                drawBank(ctx, "BankCloudyA", size: size, yFrac: 0.08, wFrac: 1.34, speed: 5, alpha: 0.85, phase: 0.11, t: t)
+                drawBank(ctx, "BankCloudyB", size: size, yFrac: 0.22, wFrac: 1.00, speed: 8, alpha: 0.78, phase: 0.44, t: t)
+                drawBank(ctx, "BankCloudyC", size: size, yFrac: 0.37, wFrac: 1.10, speed: 11, alpha: 0.68, phase: 0.77, t: t)
             case .rain:
                 drawBank(ctx, "BankRainA", size: size, yFrac: 0.08, wFrac: 1.38, speed: 6, alpha: 0.80, phase: 0.15, t: t)
                 drawBank(ctx, "BankRainB", size: size, yFrac: 0.26, wFrac: 1.02, speed: 9, alpha: 0.60, phase: 0.58, t: t)
@@ -191,14 +205,26 @@ enum WeatherSceneRenderer {
             break
         }
 
-        // ---- 可读性压暗 ----
+        // ---- 可读性压暗：顶部标题带 + 内容带（房屋/浮标）----
         ctx.fill(
-            Path(CGRect(x: 0, y: 0, width: w, height: h * 0.16)),
+            Path(CGRect(x: 0, y: 0, width: w, height: h * 0.20)),
             with: .linearGradient(
-                Gradient(colors: [isNight ? Color.black.opacity(0.30) : Color(hex: 0x061426).opacity(0.22),
+                Gradient(colors: [isNight ? Color.black.opacity(0.34) : Color(hex: 0x061426).opacity(0.30),
                                   Color.black.opacity(0)]),
                 startPoint: .zero,
-                endPoint: CGPoint(x: 0, y: h * 0.16)
+                endPoint: CGPoint(x: 0, y: h * 0.20)
+            )
+        )
+        ctx.fill(
+            Path(CGRect(x: 0, y: h * 0.16, width: w, height: h * 0.40)),
+            with: .linearGradient(
+                Gradient(stops: [
+                    .init(color: Color(hex: 0x061426).opacity(0), location: 0),
+                    .init(color: Color(hex: 0x061426).opacity(isNight ? 0.10 : 0.14), location: 0.5),
+                    .init(color: Color(hex: 0x061426).opacity(0), location: 1)
+                ]),
+                startPoint: CGPoint(x: 0, y: h * 0.16),
+                endPoint: CGPoint(x: 0, y: h * 0.56)
             )
         )
 
@@ -225,17 +251,40 @@ enum WeatherSceneRenderer {
     /// 实拍天空照片：aspect-fill + 极慢平移/缩放（Ken-Burns）
     private static func drawSkyPhoto(_ ctx: GraphicsContext, _ name: String,
                                      size: CGSize, t: TimeInterval,
-                                     scale: CGFloat = 1.10, panAmp: CGFloat = 9) {
+                                     scale: CGFloat = 1.10, panAmp: CGFloat = 9,
+                                     alpha: Double = 1) {
         let img = ctx.resolve(Image(name))
         let iw = img.size.width
         let ih = img.size.height
-        guard iw > 1, ih > 1 else { return }
+        guard iw > 1, ih > 1, alpha > 0.01 else { return }
         let sc = max(size.width / iw, size.height / ih) * scale
         let dw = iw * sc
         let dh = ih * sc
         let ox = (size.width - dw) / 2 + CGFloat(sin(t * 0.132)) * panAmp
         let oy = (size.height - dh) / 2 + CGFloat(cos(t * 0.093)) * panAmp * 0.7
-        ctx.draw(img, in: CGRect(x: ox, y: oy, width: dw, height: dh))
+        var layer = ctx
+        layer.opacity = alpha
+        layer.draw(img, in: CGRect(x: ox, y: oy, width: dw, height: dh))
+    }
+
+    // 天气切换交叉淡化的状态（Canvas 在主线程渲染，跨帧记忆上一个场景）
+    private struct SceneKey: Equatable {
+        let kind: WeatherKind
+        let night: Bool
+    }
+    nonisolated(unsafe) private static var fadeKey: SceneKey?
+    nonisolated(unsafe) private static var fadePrevBase: String?
+    nonisolated(unsafe) private static var fadeSwitchT: TimeInterval = 0
+
+    private static func baseName(for kind: WeatherKind, night: Bool) -> String {
+        if night { return "SkyNight" }
+        switch kind {
+        case .sunny: return "SkySunny"
+        case .cloudy: return "SkyCloudy"
+        case .rain: return "SkyRain"
+        case .snow: return "SkySnow"
+        case .thunderstorm: return "SkyThunder"
+        }
     }
 
     /// 羽化实拍云带：横向循环漂移（x ∈ [-w, W]），轻微上下浮动
