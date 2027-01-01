@@ -523,21 +523,22 @@ enum WeatherSceneRenderer {
 
     // MARK: 前景（雨雪与卡片交互）
 
-    /// 多云白天前景：云影缓慢扫过（整屏压暗）+ 每张玻璃卡上的斜向反光带漂移
+    /// 多云白天前景：云影缓慢扫过（整屏压暗）。
+    /// 注：不再画卡面"反光带"——那是渐变矩形在卡内移动，用户看到的就是"方框在挪"。
     private static func drawCloudySweep(ctx: GraphicsContext, frames: [CGRect], size: CGSize, t: TimeInterval) {
         let w = size.width
         let h = size.height
-        // 1) 云影：四个大椭圆软斑，水平漂移，纵向压扁
-        for i in 0..<4 {
+        // 云影：三个大椭圆软斑，水平漂移，纵向压扁（radial 渐变，无任何直边）
+        for i in 0..<3 {
             let seed = 8200 + i * 53
-            let width = Double(w) * (0.55 + 0.50 * rnd(seed))
-            let travel = Double(w) + width * 2.2
-            var raw = rnd(seed + 1) * travel + t * (7.0 + 5.0 * rnd(seed + 2))
+            let width = Double(w) * (0.60 + 0.45 * rnd(seed))
+            let travel = Double(w) + width * 2.4
+            var raw = rnd(seed + 1) * travel + t * (5.0 + 3.5 * rnd(seed + 2))
             raw = raw.truncatingRemainder(dividingBy: travel)
-            let cx = CGFloat(raw) - CGFloat(width) * 1.1 - w * 0.1
-            let cy = h * CGFloat(0.20 + 0.55 * rnd(seed + 3))
+            let cx = CGFloat(raw) - CGFloat(width) * 1.2 - w * 0.1
+            let cy = h * CGFloat(0.22 + 0.50 * rnd(seed + 3))
             let rx = CGFloat(width)
-            let ry = rx * 0.58
+            let ry = rx * 0.52
             ctx.drawLayer { layer in
                 layer.translateBy(x: cx, y: cy)
                 layer.scaleBy(x: 1, y: ry / rx)
@@ -545,8 +546,8 @@ enum WeatherSceneRenderer {
                     Path(ellipseIn: CGRect(x: -rx, y: -rx, width: rx * 2, height: rx * 2)),
                     with: .radialGradient(
                         Gradient(stops: [
-                            .init(color: Color(hex: 0x0B2438).opacity(0.14), location: 0),
-                            .init(color: Color(hex: 0x0B2438).opacity(0.07), location: 0.55),
+                            .init(color: Color(hex: 0x0B2438).opacity(0.10), location: 0),
+                            .init(color: Color(hex: 0x0B2438).opacity(0.05), location: 0.55),
                             .init(color: Color(hex: 0x0B2438).opacity(0), location: 1)
                         ]),
                         center: .zero, startRadius: 0, endRadius: rx
@@ -554,27 +555,7 @@ enum WeatherSceneRenderer {
                 )
             }
         }
-        // 2) 玻璃反光带：斜向亮带在卡面缓慢左右扫
-        for (idx, card) in frames.enumerated() where card.width > 60 && card.height > 40 {
-            let band = 0.35 + 0.30 * (0.5 + 0.5 * sin(t * 0.22 + Double(idx) * 1.7))
-            let gx = card.minX - card.width * 0.2 + CGFloat(band) * card.width * 1.3
-            let clip = Path(roundedRect: card, cornerRadius: 22)
-            ctx.drawLayer { layer in
-                layer.clip(to: clip)
-                layer.fill(
-                    Path(CGRect(x: gx - 40, y: card.minY, width: 80, height: card.height)),
-                    with: .linearGradient(
-                        Gradient(stops: [
-                            .init(color: Color.white.opacity(0), location: 0),
-                            .init(color: Color.white.opacity(0.085), location: 0.5),
-                            .init(color: Color.white.opacity(0), location: 1)
-                        ]),
-                        startPoint: CGPoint(x: gx - 40, y: card.minY),
-                        endPoint: CGPoint(x: gx + 40, y: card.minY + card.height * 0.5)
-                    )
-                )
-            }
-        }
+        _ = frames
     }
 
     static func drawOverlay(kind: WeatherKind, isNight: Bool, frames: [CGRect], size: CGSize,
