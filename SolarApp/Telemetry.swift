@@ -89,6 +89,8 @@ final class TelemetryStore: ObservableObject {
     /// 连续被拒多久才亮黄字：20 分钟历史里 partial 占比 ~23%、单次驻留约 4s，单次/连续两次不该闪黄
     private static let syncHysteresis: TimeInterval = 8
     private var holdSince: Date?
+    /// 缓存写入节流：新帧被接受后最多每 20s 写一次 UserDefaults（原来每 2s 轮询都在编码+写盘）
+    private var lastCacheSave = Date(timeIntervalSince1970: 0)
 
     // MARK: 生命周期
 
@@ -126,6 +128,13 @@ final class TelemetryStore: ObservableObject {
         holdReason = nil
         holdSince = nil
         if syncing { syncing = false }
+    }
+
+    private func persistSnapshot(_ frame: SolarData) {
+        let now = Date()
+        guard now.timeIntervalSince(lastCacheSave) >= 20 else { return }
+        lastCacheSave = now
+        HAClient.saveCache(frame)
     }
 
     /// 每轮 tick 末尾调用：时间到了但中间没有再被拒，也要把黄字点亮
@@ -189,6 +198,7 @@ final class TelemetryStore: ObservableObject {
                 } else {
                     clearHold()
                     if judged != snapshot { snapshot = judged }
+                    persistSnapshot(judged)
                     logFrame(judged, verdict: "通过", accepted: true)
                 }
             }
@@ -244,6 +254,7 @@ final class TelemetryStore: ObservableObject {
         }
         clearHold()
         snapshot = frame
+        persistSnapshot(frame)
         logFrame(frame, verdict: "通过", accepted: true)
     }
 

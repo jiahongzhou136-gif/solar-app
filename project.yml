@@ -26,6 +26,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zhoujh.solar.app
+        CODE_SIGN_ENTITLEMENTS: SolarApp/SolarApp.entitlements
         INFOPLIST_FILE: SolarApp/Info.plist
         PRODUCT_NAME: SolarApp
         TARGETED_DEVICE_FAMILY: "1"
@@ -49,6 +50,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zhoujh.solar.app.widget
+        CODE_SIGN_ENTITLEMENTS: SolarWidget/SolarWidget.entitlements
         PRODUCT_NAME: SolarWidget
         INFOPLIST_FILE: SolarWidget/Info.plist
         TARGETED_DEVICE_FAMILY: "1"

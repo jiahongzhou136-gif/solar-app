@@ -155,16 +155,6 @@ enum Sanity {
 enum WeatherKind: String, CaseIterable {
     case sunny, cloudy, rain, snow, thunderstorm
 
-    var imageName: String {
-        switch self {
-        case .sunny:  return "WeatherSunny"
-        case .cloudy: return "WeatherCloudy"
-        case .rain:   return "WeatherRain"
-        case .snow:   return "WeatherCloudy"
-        case .thunderstorm: return "WeatherRain"
-        }
-    }
-
     /// 白天符号
     var symbol: String {
         switch self {
@@ -739,7 +729,8 @@ struct HAClient {
 
     private static let solarCacheKey = "solar.frame.v3"
 
-    private static func saveCache(_ frame: SolarData) {
+    /// 由 TelemetryStore 在「接受新帧」时节流写入（原实现每 2s 轮询都编码+写盘，重复帧也写）
+    static func saveCache(_ frame: SolarData) {
         guard !frame.isEmptyReading, let data = try? JSONEncoder().encode(CachedSolar(frame)) else { return }
         UserDefaults.standard.set(data, forKey: solarCacheKey)
     }
@@ -757,7 +748,6 @@ struct HAClient {
     func fetchSolar() async throws -> SolarData {
         let now = Date()
         if let frame = try await fetchSnapshotFrame(fetchedAt: now) {
-            Self.saveCache(frame)
             return frame
         }
         return try await fetchLegacySolar(fetchedAt: now)
@@ -868,7 +858,6 @@ struct HAClient {
         if parsed.isEmptyReading {
             throw HAError.unexpectedBody(String(text.prefix(100)))
         }
-        Self.saveCache(parsed)
         return parsed
     }
 

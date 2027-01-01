@@ -4,7 +4,7 @@ import SwiftUI
 struct WeatherPreviewView: View {
     @State private var kind: WeatherKind = .rain
     @State private var isNight = false
-    @State private var cardFrames: [CGRect] = []
+    @StateObject private var cardFrames = WeatherFrameStore()
 
     var body: some View {
         ZStack {
@@ -24,8 +24,7 @@ struct WeatherPreviewView: View {
             .padding(.horizontal, 20)
             .padding(.top, 96)
 
-            WeatherOverlay(kind: kind, frames: cardFrames)
-                .ignoresSafeArea()
+            WeatherOverlay(kind: kind, framesStore: cardFrames)
 
             VStack {
                 controlBar
@@ -34,7 +33,7 @@ struct WeatherPreviewView: View {
             }
         }
         .coordinateSpace(name: "weatherSpace")
-        .onPreferenceChange(WeatherCardFrames.self) { cardFrames = $0 }
+        .onPreferenceChange(WeatherCardFrames.self) { cardFrames.update($0) }
         .navigationTitle("天气预览")
         .navigationBarTitleDisplayMode(.inline)
     }

@@ -1,0 +1,150 @@
+name: Build signed IPA (optional)
+
+# 需要先在仓库 Secrets 里配置（见 iOS签名方案-2027-01-01.md）：
+#   APPLE_TEAM_ID      Apple Developer Team ID
+#   ASC_KEY_ID         App Store Connect API Key ID
+#   ASC_ISSUER_ID      App Store Connect API Issuer ID
+#   ASC_PRIVATE_KEY    AuthKey_<KEY_ID>.p8 全文
+# 没有配置时本工作流会安全跳过，不影响默认的未签名构建。
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_method:
+        description: "ad-hoc（1 年有效，需设备 UDID 已登记）或 app-store-connect（上传 TestFlight，90 天）"
+        required: false
+        default: ad-hoc
+
+jobs:
+  signed:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check signing secrets
+        id: cfg
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          if [ -z "$TEAM_ID" ] || [ -z "$KEY_ID" ] || [ -z "$ISSUER" ] || [ -z "$PRIVATE_KEY" ]; then
+            echo "ready=0" >> "$GITHUB_OUTPUT"
+            echo "::notice::签名 Secrets 未配置，跳过签名构建（参考 iOS签名方案-2027-01-01.md）"
+          else
+            echo "ready=1" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Locate project root
+        if: steps.cfg.outputs.ready == '1'
+        run: |
+          if [ -f project.yml ]; then ROOT="."; else ROOT="ios-app"; fi
+          echo "ROOT=$ROOT" >> "$GITHUB_ENV"
+
+      - name: Install XcodeGen
+        if: steps.cfg.outputs.ready == '1'
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        if: steps.cfg.outputs.ready == '1'
+        run: |
+          cd "$GITHUB_WORKSPACE/$ROOT"
+          xcodegen generate
+          ls -la
+
+      - name: Write App Store Connect API key
+        if: steps.cfg.outputs.ready == '1'
+        env:
+          PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          mkdir -p "$HOME/private_keys"
+          printf '%s' "$PRIVATE_KEY" > "$HOME/private_keys/AuthKey_${KEY_ID}.p8"
+          chmod 600 "$HOME/private_keys/AuthKey_${KEY_ID}.p8"
+
+      - name: Archive (automatic signing)
+        if: steps.cfg.outputs.ready == '1'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          cd "$GITHUB_WORKSPACE/$ROOT"
+          xcodebuild archive \
+            -project SolarApp.xcodeproj \
+            -scheme SolarApp \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/SolarApp.xcarchive" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/private_keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER" \
+            DEVELOPMENT_TEAM="$TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            CODE_SIGNING_ALLOWED=YES \
+            CODE_SIGNING_REQUIRED=YES
+
+      - name: Export IPA
+        if: steps.cfg.outputs.ready == '1'
+        env:
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+          METHOD: ${{ inputs.export_method }}
+        run: |
+          cd "$GITHUB_WORKSPACE/$ROOT"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>method</key>
+              <string>${METHOD}</string>
+              <key>signingStyle</key>
+              <string>automatic</string>
+              <key>teamID</key>
+              <string>${TEAM_ID}</string>
+              <key>stripSwiftSymbols</key>
+              <true/>
+              <key>compileBitcode</key>
+              <false/>
+              <key>destination</key>
+              <string>export</string>
+          </dict>
+          </plist>
+          PLIST
+          mkdir -p "$RUNNER_TEMP/export"
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/SolarApp.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/private_keys/AuthKey_${KEY_ID}.p8" \
+            -authenticationKeyID "$KEY_ID" \
+            -authenticationKeyIssuerID "$ISSUER"
+          cp "$RUNNER_TEMP/export/"*.ipa "$RUNNER_TEMP/SolarApp-signed.ipa"
+          ls -lh "$RUNNER_TEMP/SolarApp-signed.ipa"
+
+      - name: Upload signed IPA artifact
+        if: steps.cfg.outputs.ready == '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: SolarApp-signed-ipa
+          path: ${{ runner.temp }}/SolarApp-signed.ipa
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload to TestFlight (app-store-connect only)
+        if: steps.cfg.outputs.ready == '1' && inputs.export_method != 'ad-hoc'
+        continue-on-error: true
+        env:
+          KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ISSUER: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcrun altool --upload-app -f "$RUNNER_TEMP/SolarApp-signed.ipa" -t ios \
+            --apiKey "$KEY_ID" --apiIssuer "$ISSUER" || \
+            echo "::warning::altool 上传失败（新版 Xcode 可能已移除），请改用 Transporter 或 fastlane pilot 上传产物"
