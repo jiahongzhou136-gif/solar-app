@@ -174,8 +174,9 @@ enum WeatherSceneRenderer {
             case .snow:
                 drawBank(ctx, "BankSnowA", size: size, yFrac: 0.12, wFrac: 1.18, speed: 5, alpha: 0.90, phase: 0.20, t: t)
                 drawBank(ctx, "BankSnowB", size: size, yFrac: 0.28, wFrac: 0.98, speed: 8, alpha: 0.85, phase: 0.60, t: t)
+            default:
+                break // 雨/雷暴：天空本身即云，矩形云带会露出方框，仅靠底图慢漂+降水+闪电
             }
-            default:/n                break // 雨/雷暴：天空本身即云，矩形云带会露出"方框"，仅靠底图慢漂+降水+闪电
         } else {
             drawBank(ctx, "BankNightA", size: size, yFrac: 0.09, wFrac: 1.30, speed: 4, alpha: 0.80, phase: 0.12, t: t)
             if kind != .sunny {
